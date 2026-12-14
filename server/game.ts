@@ -1,6 +1,6 @@
 // Pure Bluff game engine: no sockets, no timers. Every action returns the events it caused.
 import {
-  RANKS, SUITS, MIN_PLAYERS, decksFor,
+  RANKS, SUITS, MIN_PLAYERS, decksFor, maxThrowFor,
   type Card, type Rank, type Standing,
 } from '../shared/types.js';
 
@@ -19,6 +19,8 @@ export interface Round {
   /** The exact cards of the most recent throw: the only cards a bluff call checks. */
   lastThrow: { playerId: string; cards: Card[] } | null;
   passesInRow: number;
+  /** Who started the round, and with how many cards. */
+  opener: { playerId: string; count: number } | null;
 }
 
 export type GameEvent =
@@ -59,6 +61,10 @@ export interface GameOptions {
   /** Tests only: fixed hands instead of a shuffled deal. */
   presetHands?: Card[][];
   startingPlayerId?: string;
+  /** Decks to deal from; defaults to decksFor(players). */
+  deckCount?: 1 | 2;
+  /** Whether a player's last throw can still be challenged (default true). Off: they finish at once. */
+  challengeLastCards?: boolean;
 }
 
 export class BluffGame {
@@ -66,17 +72,19 @@ export class BluffGame {
   readonly deckCount: number;
   turnId: string;
   pile: Card[] = [];
-  round: Round = { claimedRank: null, lastThrow: null, passesInRow: 0 };
+  round: Round = { claimedRank: null, lastThrow: null, passesInRow: 0, opener: null };
   finishOrder: string[] = [];
   /** A player who threw their last cards; they finish once that throw survives. */
   pendingFinishId: string | null = null;
   over = false;
   standings: Standing[] | null = null;
+  readonly challengeLastCards: boolean;
 
   constructor(players: { id: string; name: string }[], opts: GameOptions = {}) {
     if (players.length < MIN_PLAYERS) throw new GameError(`Need at least ${MIN_PLAYERS} players`);
     const rng = opts.rng ?? Math.random;
-    this.deckCount = decksFor(players.length);
+    this.deckCount = opts.deckCount ?? decksFor(players.length);
+    this.challengeLastCards = opts.challengeLastCards ?? true;
     this.players = players.map((p) => ({ id: p.id, name: p.name, hand: [], finished: false }));
     if (opts.presetHands) {
       this.players.forEach((p, i) => (p.hand = [...(opts.presetHands![i] ?? [])]));
@@ -124,7 +132,7 @@ export class BluffGame {
   }
 
   private resetRound(): void {
-    this.round = { claimedRank: null, lastThrow: null, passesInRow: 0 };
+    this.round = { claimedRank: null, lastThrow: null, passesInRow: 0, opener: null };
   }
 
   /** The pending player's last throw survived: they finish in the next place. */
@@ -172,6 +180,8 @@ export class BluffGame {
   throwCards(playerId: string, cardIds: string[], rank?: Rank): GameEvent[] {
     const p = this.assertTurn(playerId);
     if (cardIds.length === 0) throw new GameError('Select at least one card');
+    const max = maxThrowFor(this.deckCount);
+    if (cardIds.length > max) throw new GameError(`You can put at most ${max} cards at a time`);
     if (new Set(cardIds).size !== cardIds.length) throw new GameError('Duplicate cards');
     const cards = cardIds.map((id) => {
       const c = p.hand.find((h) => h.id === id);
@@ -186,7 +196,10 @@ export class BluffGame {
     if (this.over) return events;
 
     // The first claim of the round fixes the rank; later throws must claim the same rank.
-    if (this.round.claimedRank === null) this.round.claimedRank = rank!;
+    if (this.round.claimedRank === null) {
+      this.round.claimedRank = rank!;
+      this.round.opener = { playerId, count: cards.length };
+    }
     const ids = new Set(cardIds);
     p.hand = p.hand.filter((c) => !ids.has(c.id));
     this.pile.push(...cards);
@@ -194,7 +207,14 @@ export class BluffGame {
     this.round.passesInRow = 0;
     events.push({ type: 'thrown', playerId, count: cards.length, rank: this.round.claimedRank });
 
-    if (p.hand.length === 0) this.pendingFinishId = p.id;
+    if (p.hand.length === 0) {
+      this.pendingFinishId = p.id;
+      // Without challenges on last cards, the player is out as soon as their hand is empty.
+      if (!this.challengeLastCards) {
+        this.finalizePending(events);
+        if (this.over) return events;
+      }
+    }
     this.turnId = this.nextActiveAfter(p.id);
     return events;
   }
@@ -235,6 +255,9 @@ export class BluffGame {
     const claimedRank = this.round.claimedRank;
     if (!last || !claimedRank) throw new GameError('There is no throw to call');
     if (last.playerId === callerId) throw new GameError("You can't call bluff on yourself");
+    // Their last throw already stood (someone acted after it, or last cards can't be challenged).
+    if (this.player(last.playerId).finished) throw new GameError(`${this.player(last.playerId).name} has already finished`);
+    if (this.turnId !== callerId) throw new GameError('You can only call bluff on your turn');
 
     const results = last.cards.map((c) => c.rank === claimedRank);
     const liar = results.some((ok) => !ok);

@@ -59,12 +59,14 @@ export function Home({ initialCode, busy, onCreate, onJoin }: {
       <details className="rules">
         <summary>How to play</summary>
         <ul>
-          <li>Everyone gets an equal share of the deck: 1 deck for 3–6 players, 2 decks for 7 or more.</li>
-          <li>The first player in a round throws any number of cards face down and claims a rank, e.g. "3 Kings".</li>
+          <li>Everyone gets an equal share of the deck: 1 deck for 3–6 players, 2 decks for 7 or more (the host can change this).</li>
+          <li>The first player in a round throws 1 to 4 cards face down and claims a rank, e.g. "3 Kings". With 2 decks (7+ players) you can throw up to 8.</li>
           <li>Everyone after must claim that same rank (truthfully or not) or pass.</li>
-          <li>Anyone can call <b>Bluff</b>. Only the last player's cards are turned over. If even one isn't the claimed rank, the thrower takes the whole pile. Otherwise the caller does.</li>
+          <li>On your turn you can call <b>Bluff</b> on the last throw. Only the last player's cards are turned over. If even one isn't the claimed rank, the thrower takes the whole pile. Otherwise the caller does.</li>
           <li>If everyone passes, the pile is discarded and the last thrower starts a new round.</li>
           <li>Empty your hand to finish. The game ends when only two players are left.</li>
+          <li>Each turn has a time limit (the host picks it, 60 seconds by default). If yours runs out, the game passes for you, or throws your lowest card if you start the round.</li>
+          <li>After a game, tap <b>Play again</b> within a minute to play another round in the same room.</li>
         </ul>
       </details>
     </div>

@@ -5,6 +5,8 @@ import { PlayingCard } from './Card';
 interface Props {
   cards: Card[];
   selected: string[];
+  /** Most cards that can be thrown at once (4 per deck). */
+  maxSelect: number;
   onToggle: (id: string) => void;
   onSelectRank: (id: string) => void;
   width: number;
@@ -16,15 +18,23 @@ interface Props {
 }
 
 /** Your fanned hand. Click to select any number of cards; double-click selects every card of that rank. */
-export function Hand({ cards, selected, onToggle, onSelectRank, width, cw, introId, disabled, registerEl }: Props) {
+export function Hand({ cards, selected, maxSelect, onToggle, onSelectRank, width, cw, introId, disabled, registerEl }: Props) {
   const n = cards.length;
-  const usable = Math.max(cw, width - 24);
+  const mid = (n - 1) / 2;
+  // Narrow screens get a flatter fan, so the outer cards don't swing as far sideways.
+  const fan = Math.min(3, (width < 640 ? 24 : 36) / Math.max(n, 1));
+  // Each card rotates about a point below it (transformOrigin 50% 120%), which pushes the
+  // outer cards' top corners outward. Reserve that much space on each side, plus room for the
+  // 1.08 selected scale, so they stay on screen.
+  const tilt = (mid * fan * Math.PI) / 180;
+  const swing = Math.max(0, (cw / 2) * (Math.cos(tilt) - 1) + cw * 1.4 * 1.2 * Math.sin(tilt));
+  const pad = 10 + swing + cw * 0.04;
+  const usable = Math.max(cw, width - pad * 2);
   const step = n > 1 ? Math.min(cw * 0.62, (usable - cw) / (n - 1)) : 0;
   const total = cw + step * (n - 1);
   const start = (width - total) / 2;
-  const mid = (n - 1) / 2;
-  const fan = Math.min(3, 36 / Math.max(n, 1));
   const sel = new Set(selected);
+  const full = selected.length >= maxSelect;
 
   return (
     <div className="hand" style={{ height: cw * 1.4 + 40 }}>
@@ -36,7 +46,7 @@ export function Hand({ cards, selected, onToggle, onSelectRank, width, cw, intro
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.8 }}
           >
-            {selected.length} selected
+            {selected.length} / {maxSelect} selected
           </motion.div>
         )}
       </AnimatePresence>
@@ -49,7 +59,7 @@ export function Hand({ cards, selected, onToggle, onSelectRank, width, cw, intro
             <motion.div
               key={`${introId}-${card.id}`}
               ref={(el) => registerEl(card.id, el)}
-              className={`hand-card ${isSel ? 'selected' : ''} ${disabled ? 'disabled' : ''}`}
+              className={`hand-card ${isSel ? 'selected' : ''} ${disabled ? 'disabled' : ''} ${full && !isSel ? 'maxed' : ''}`}
               style={{ zIndex: i, transformOrigin: '50% 120%' }}
               initial={{ x: start + i * step, y: 60, opacity: 0, rotate: off * fan }}
               animate={{

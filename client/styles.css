@@ -20,8 +20,18 @@ input, button { font: inherit; }
 .app { display: flex; height: 100%; }
 .main { flex: 1; position: relative; min-width: 0; overflow: hidden;
   background: radial-gradient(ellipse at 50% 40%, #135c3a 0%, #0a3a24 55%, #04150d 100%); }
-.side { width: 300px; border-left: 1px solid rgba(255,255,255,.08); background: #06190f; display: flex; }
-.chat-toggle { display: none; }
+.side { width: 300px; flex: none; border-left: 1px solid rgba(255,255,255,.08); background: #06190f; display: flex; overflow: hidden;
+  transition: width .3s ease, border-color .3s; }
+.side .chat { width: 300px; flex: none; }
+/* Laptop: the chat slides shut and the table grows to fill the space. */
+.app:not(.chat-open) .side { width: 0; border-left-color: transparent; }
+.chat-toggle { display: grid; place-items: center; position: fixed; top: 10px; right: 10px; z-index: 95; width: 44px; height: 44px;
+  border-radius: 50%; border: 1px solid var(--gold); background: #0b2418; color: var(--ink); font-size: 1.2rem; cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0,0,0,.4); transition: right .3s ease, transform .1s; }
+.chat-toggle:hover { transform: scale(1.06); }
+.app.chat-open .chat-toggle { right: 310px; }
+.chat-toggle .badge { position: absolute; top: -4px; right: -4px; background: var(--red); color: #fff; border-radius: 99px;
+  font-size: .7rem; padding: 1px 6px; font-weight: 700; }
 
 /* ---------- buttons & inputs ---------- */
 .btn { background: linear-gradient(180deg, #f6d06b, #d9a62e); color: #2b1d00; border: 0; border-radius: 10px;
@@ -204,11 +214,73 @@ input:focus { border-color: var(--gold); }
   .side { position: fixed; right: 0; top: 0; bottom: 0; width: min(320px, 88vw); z-index: 90; transform: translateX(100%);
     transition: transform .25s ease; box-shadow: -10px 0 40px rgba(0,0,0,.5); }
   .app.chat-open .side { transform: translateX(0); }
-  .chat-toggle { display: grid; place-items: center; position: fixed; top: 10px; right: 10px; z-index: 95; width: 44px; height: 44px;
-    border-radius: 50%; border: 1px solid var(--gold); background: #0b2418; color: var(--ink); font-size: 1.2rem; cursor: pointer; }
-  .chat-toggle .badge { position: absolute; top: -4px; right: -4px; background: var(--red); color: #fff; border-radius: 99px;
-    font-size: .7rem; padding: 1px 6px; font-weight: 700; }
+  /* Phone: the chat is a drawer over the table, so it keeps its width and slides instead. */
+  .app:not(.chat-open) .side { width: min(320px, 88vw); }
+  .side .chat { width: 100%; }
+  .app.chat-open .chat-toggle { right: 10px; }
   .btn-bluff { font-size: .95rem; padding: 8px 14px; }
   .verdict { font-size: 2.4rem; }
   .reveal-title { font-size: .95rem; white-space: normal; width: 90%; }
 }
+
+/* ---------- pinned round log (start of round + last throw only) ---------- */
+.round-log { overflow: hidden; border-bottom: 1px solid rgba(255,255,255,.08); background: rgba(242,193,78,.07); }
+.round-log-line { padding: 7px 14px; font-size: .88rem; font-weight: 600; color: #fbe6a8; display: flex; flex-direction: column; gap: 1px; }
+.round-log-line.last { border-top: 1px dashed rgba(242,193,78,.25); color: var(--ink); }
+.round-log-label { font-size: .68rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 700; }
+
+/* Selection limit reached: unselected cards dim until one is deselected. */
+.hand-card.maxed { filter: brightness(.7); cursor: not-allowed; }
+
+/* ---------- top-left tools: sound toggle and reactions ---------- */
+.top-tools { position: fixed; top: 10px; left: 10px; z-index: 95; display: flex; gap: 8px; align-items: center; }
+.tool-btn { width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(242,193,78,.6); background: #0b2418; color: var(--ink);
+  font-size: 1.15rem; cursor: pointer; display: grid; place-items: center; box-shadow: 0 4px 14px rgba(0,0,0,.4); }
+.tool-btn.on { border-color: var(--gold); box-shadow: 0 0 14px rgba(242,193,78,.5); }
+.react-tray { display: flex; gap: 2px; background: #0b2418; border: 1px solid var(--gold); border-radius: 99px; padding: 3px 6px;
+  box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+.react-tray button { background: none; border: 0; font-size: 1.45rem; width: 40px; height: 40px; cursor: pointer; border-radius: 50%; }
+.react-tray button:hover { background: rgba(255,255,255,.08); }
+.reaction { position: absolute; z-index: 45; pointer-events: none; font-size: 2.4rem; translate: -50% -50%;
+  display: flex; flex-direction: column; align-items: center; filter: drop-shadow(0 4px 8px rgba(0,0,0,.5)); }
+.reaction small { font-size: .75rem; font-weight: 700; background: rgba(0,0,0,.55); padding: 1px 8px; border-radius: 99px; }
+
+/* ---------- turn timer ---------- */
+.seat-timer { font-size: .75rem; font-weight: 800; color: var(--gold); background: rgba(0,0,0,.55); padding: 1px 8px; border-radius: 99px; }
+.turn-clock { font-weight: 800; color: var(--gold); background: rgba(0,0,0,.4); padding: 3px 10px; border-radius: 99px; font-variant-numeric: tabular-nums; }
+.seat-timer.low, .turn-clock.low { color: #fff; background: var(--red); animation: clock-pulse .5s ease-in-out infinite alternate; }
+@keyframes clock-pulse { to { transform: scale(1.1); } }
+
+/* ---------- lobby: kick, settings, scores ---------- */
+.kick { margin-left: auto; width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(255,255,255,.2); background: rgba(230,57,70,.15);
+  color: #ffb4b4; cursor: pointer; font-size: .75rem; flex: none; }
+.tag + .kick { margin-left: 6px; }
+.kick:hover { background: var(--red); color: #fff; }
+.settings { text-align: left; }
+.settings label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0;
+  border-bottom: 1px solid rgba(255,255,255,.06); }
+.settings label b { color: var(--gold); font-weight: 700; }
+.settings select { background: #0b2418; color: var(--ink); border: 1px solid rgba(255,255,255,.2); border-radius: 8px; padding: 6px 8px; font: inherit; }
+.settings input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--gold); }
+.settings-note { font-size: .8rem; margin: 8px 0 0; }
+.scores { text-align: left; }
+.scores table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.scores th { color: var(--muted); font-weight: 600; font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; text-align: right; padding: 4px 6px; }
+.scores td { padding: 6px; text-align: right; border-top: 1px solid rgba(255,255,255,.06); }
+.scores th:first-child, .scores td:first-child { text-align: left; }
+.scores tr.me td { color: var(--gold); }
+
+/* ---------- game over: rematch countdown ---------- */
+.modal { max-height: calc(100% - 16px); overflow-y: auto; }
+.rematch { margin-top: 14px; padding: 12px; border-radius: 12px; background: rgba(242,193,78,.07); border: 1px solid rgba(242,193,78,.25); }
+.rematch-head { display: flex; justify-content: space-between; align-items: center; }
+.rematch-clock { font-weight: 800; font-size: 1.3rem; color: var(--gold); font-variant-numeric: tabular-nums; }
+.rematch-clock.low { color: var(--red); }
+.rematch-players { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; justify-content: center; }
+.rematch-chip { padding: 3px 10px; border-radius: 99px; background: rgba(255,255,255,.06); color: var(--muted); font-size: .85rem; }
+.rematch-chip.in { background: rgba(45,199,109,.2); color: #b8f5d0; font-weight: 700; }
+.rematch-note { font-size: .8rem; margin: 8px 0 0; }
+.rematch .row { margin-top: 10px; }
+.next-settings { margin-top: 12px; text-align: left; }
+.next-settings summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
+.modal .scores h3 { margin: 16px 0 6px; font-size: 1rem; }

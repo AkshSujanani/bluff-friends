@@ -27,6 +27,10 @@ export function rankPlural(rank: Rank, count: number): string {
 
 export const MIN_PLAYERS = 3;
 export const MAX_PLAYERS = 12;
+/** Each rank appears 4 times per deck, so one throw can hold at most 4 cards per deck in play. */
+export const CARDS_PER_RANK = 4;
+export const maxThrowFor = (deckCount: number): number => CARDS_PER_RANK * deckCount;
+
 /** 1 deck for 3–6 players, 2 decks for 7+. */
 export const decksFor = (players: number): number => (players <= 6 ? 1 : 2);
 
@@ -34,6 +38,52 @@ export const decksFor = (players: number): number => (players <= 6 ? 1 : 2);
 export const DEAL_LOCK_MS = 5200;
 export const REVEAL_LOCK_MS = 3800;
 export const DISCARD_LOCK_MS = 1000;
+
+// ---------- room settings ----------
+
+/** Seconds a player gets per turn before the server moves for them; 0 = no limit. */
+export const TURN_LIMITS = [0, 30, 45, 60, 90] as const;
+export type TurnLimit = (typeof TURN_LIMITS)[number];
+
+export interface RoomSettings {
+  turnSeconds: TurnLimit;
+  /** 'auto' = 1 deck for 3–6 players, 2 for 7+. */
+  decks: 'auto' | 1 | 2;
+  /** On: a player who throws their last cards can still be caught bluffing. Off: they finish at once. */
+  challengeLastCards: boolean;
+}
+
+export const DEFAULT_SETTINGS: RoomSettings = { turnSeconds: 60, decks: 'auto', challengeLastCards: true };
+
+/** How long players have to opt into the next game after one ends. */
+export const REMATCH_MS = 60_000;
+
+export const REACTIONS = ['😂', '🤥', '👀', '😱', '👏', '🔥'] as const;
+export type Reaction = (typeof REACTIONS)[number];
+
+/** Running totals for everyone who has played in this room. */
+export interface ScoreRow {
+  playerId: string;
+  name: string;
+  games: number;
+  wins: number;
+  /** Each game: (number of players − place), so 1st scores most and last scores 0. */
+  points: number;
+}
+
+export interface ReactionEvent {
+  id: string;
+  playerId: string;
+  name: string;
+  emoji: Reaction;
+}
+
+export interface RematchView {
+  /** Milliseconds until the next game deals with whoever is in. */
+  msLeft: number;
+  /** Everyone connected to the room, and whether they tapped Play again. */
+  players: { id: string; name: string; ready: boolean }[];
+}
 
 export interface Standing {
   playerId: string;
@@ -57,6 +107,8 @@ export interface GameView {
   pileCount: number;
   /** Rank set by the first throw of the current round; null at the start of a round. */
   claimedRank: Rank | null;
+  /** The throw that started the current round. */
+  roundStart: { playerId: string; count: number } | null;
   lastThrow: { playerId: string; count: number } | null;
   passesInRow: number;
   /** Only the viewing player's own cards. */
@@ -65,6 +117,8 @@ export interface GameView {
   standings: Standing[] | null;
   /** Milliseconds until the server accepts game actions again. */
   lockMs: number;
+  /** Milliseconds left in the current turn; null when there is no turn limit. */
+  turnMsLeft: number | null;
   deckCount: number;
 }
 
@@ -75,6 +129,12 @@ export interface RoomView {
   phase: 'lobby' | 'playing' | 'over';
   players: PublicPlayer[];
   game: GameView | null;
+  settings: RoomSettings;
+  scores: ScoreRow[];
+  /** Set while a finished game waits for players to opt into the next one. */
+  rematch: RematchView | null;
+  /** True when you are in the room but not dealt into the current game. */
+  spectating: boolean;
 }
 
 export interface ChatMessage {
@@ -128,7 +188,12 @@ export interface ClientToServerEvents {
   'game:pass': (ack: (r: Ack) => void) => void;
   'game:bluff': (ack: (r: Ack) => void) => void;
   'game:restart': (ack: (r: Ack) => void) => void;
-  'chat:send': (text: string) => void;
+  'game:rematch': (p: { ready: boolean }, ack: (r: Ack) => void) => void;
+  'game:rematchNow': (ack: (r: Ack) => void) => void;
+  'room:settings': (p: Partial<RoomSettings>, ack: (r: Ack) => void) => void;
+  'room:kick': (p: { playerId: string }, ack: (r: Ack) => void) => void;
+  'room:react': (emoji: string) => void;
+  'chat:send': (text: string, ack?: (r: Ack) => void) => void;
 }
 
 export interface ServerToClientEvents {
@@ -140,4 +205,6 @@ export interface ServerToClientEvents {
   'game:reveal': (e: RevealEvent) => void;
   'game:discarded': (e: DiscardedEvent) => void;
   'game:over': (e: { standings: Standing[] }) => void;
+  'room:reaction': (e: ReactionEvent) => void;
+  'room:kicked': (e: { reason: string }) => void;
 }

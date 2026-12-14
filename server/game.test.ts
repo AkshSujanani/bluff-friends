@@ -100,6 +100,13 @@ describe('bluff check uses only the last throw', () => {
     g.throwCards('p0', [g.players[0]!.hand[0]!.id], 'K');
     expect(() => g.callBluff('p0')).toThrow(/yourself/);
   });
+  it('only the player whose turn it is can call bluff', () => {
+    const g = game([hand('K', 'Q'), hand('3'), hand('5')]);
+    g.throwCards('p0', [g.players[0]!.hand[0]!.id], 'K');
+    expect(g.turnId).toBe('p1');
+    expect(() => g.callBluff('p2')).toThrow(/your turn/);
+    expect(g.callBluff('p1')[0]).toMatchObject({ type: 'reveal', callerId: 'p1' });
+  });
 });
 
 describe('passing', () => {
@@ -127,15 +134,15 @@ describe('finishing and game end', () => {
   it('does not finish a player caught lying with their last cards', () => {
     const g = game([hand('2'), hand('3', '4'), hand('5', '6'), hand('7', '8')]);
     g.throwCards('p0', ids(g.players[0]!.hand), 'K');
-    const ev = g.callBluff('p2');
+    const ev = g.callBluff('p1');
     expect(ev.some((e) => e.type === 'finished')).toBe(false);
     expect(g.player('p0').hand.length).toBe(1);
-    expect(g.turnId).toBe('p2');
+    expect(g.turnId).toBe('p1');
   });
   it('finishes a player whose last throw was honestly challenged, and skips them', () => {
     const g = game([hand('K'), hand('3', '4'), hand('5', '6'), hand('7', '8')]);
     g.throwCards('p0', ids(g.players[0]!.hand), 'K');
-    const ev = g.callBluff('p2');
+    const ev = g.callBluff('p1');
     expect(ev).toContainEqual({ type: 'finished', playerId: 'p0', place: 1 });
     expect(g.turnId).toBe('p1'); // winner p0 is out, so the next active player leads
     g.throwCards('p1', [g.player('p1').hand[0]!.id], '3');
@@ -168,5 +175,45 @@ describe('finishing and game end', () => {
       { playerId: 'p4', name: 'P4', place: 5, cardsLeft: 3 },
     ]);
     expect(ev.at(-1)?.type).toBe('over');
+  });
+});
+
+describe('throw size limit (4 of each rank per deck)', () => {
+  it('rejects more than 4 cards with one deck', () => {
+    const g = game([hand('K', 'K', 'K', 'K', '2'), hand('3'), hand('5')]);
+    expect(() => g.throwCards('p0', ids(g.player('p0').hand), 'K')).toThrow(/at most 4/);
+    expect(g.player('p0').hand.length).toBe(5); // nothing was taken
+    const ev = g.throwCards('p0', ids(g.player('p0').hand.slice(0, 4)), 'K');
+    expect(ev).toContainEqual(expect.objectContaining({ type: 'thrown', count: 4 }));
+  });
+  it('allows up to 8 cards with two decks (7+ players)', () => {
+    const nine = hand('K', 'K', 'K', 'K', 'K', 'K', 'K', 'K', '2');
+    const g = game([nine, ...Array.from({ length: 6 }, () => hand('3'))]);
+    expect(g.deckCount).toBe(2);
+    expect(() => g.throwCards('p0', ids(nine), 'K')).toThrow(/at most 8/);
+    g.throwCards('p0', ids(nine.slice(0, 8)), 'K');
+    expect(g.player('p0').hand.length).toBe(1);
+  });
+});
+
+describe('room options', () => {
+  it('deals from the requested number of decks', () => {
+    const g = new BluffGame(players(3), { deckCount: 2 });
+    expect(g.deckCount).toBe(2);
+    expect(g.players.reduce((n, p) => n + p.hand.length, 0)).toBe(104);
+  });
+  it('finishes a player at once when last cards cannot be challenged', () => {
+    const g = new BluffGame(players(4), { presetHands: [hand('2'), hand('3', '4'), hand('5', '6'), hand('7', '8')], startingPlayerId: 'p0', challengeLastCards: false });
+    const ev = g.throwCards('p0', ids(g.players[0]!.hand), 'K');
+    expect(ev).toContainEqual({ type: 'finished', playerId: 'p0', place: 1 });
+    expect(g.turnId).toBe('p1');
+    expect(() => g.callBluff('p1')).toThrow(/already finished/);
+  });
+  it('cannot challenge a last throw after someone has passed on it', () => {
+    const g = game([hand('2'), hand('3', '4'), hand('5', '6'), hand('7', '8')]);
+    g.throwCards('p0', ids(g.players[0]!.hand), 'K');
+    g.pass('p1');
+    expect(g.player('p0').finished).toBe(true);
+    expect(() => g.callBluff('p2')).toThrow(/already finished/);
   });
 });

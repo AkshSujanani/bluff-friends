@@ -2,8 +2,10 @@ import { randomUUID, randomInt } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import { BluffGame, GameError, type GameEvent } from './game.js';
 import {
-  MAX_PLAYERS, MIN_PLAYERS, DEAL_LOCK_MS, REVEAL_LOCK_MS, DISCARD_LOCK_MS, rankPlural,
+  MAX_PLAYERS, MIN_PLAYERS, DEAL_LOCK_MS, REVEAL_LOCK_MS, DISCARD_LOCK_MS, REMATCH_MS,
+  DEFAULT_SETTINGS, TURN_LIMITS, REACTIONS,
   type ChatMessage, type ClientToServerEvents, type ServerToClientEvents, type RoomView, type Ack,
+  type RoomSettings, type ScoreRow, type Standing, type Reaction, type TurnLimit,
 } from '../shared/types.js';
 
 type IO = Server<ClientToServerEvents, ServerToClientEvents>;
@@ -15,6 +17,9 @@ interface Member {
   name: string;
   socketId: string | null;
   disconnectedAt: number | null;
+  /** Send times of recent chat messages, for the rate limit. */
+  chatTimes: number[];
+  lastReactionAt: number;
 }
 
 interface Room {
@@ -25,13 +30,24 @@ interface Room {
   chat: ChatMessage[];
   lockedUntil: number;
   lastActivity: number;
+  settings: RoomSettings;
+  scores: Map<string, ScoreRow>;
+  /** When the current turn runs out; null with no turn limit. */
+  turnDeadline: number | null;
+  /** The one pending timer: the turn limit while playing, the rematch countdown after a game. */
+  timer: ReturnType<typeof setTimeout> | null;
+  rematch: { deadline: number; ready: Set<string> } | null;
 }
 
 const rooms = new Map<string, Room>();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const LOBBY_DROP_MS = 30_000;
+/** With no turn limit set, a disconnected player still gets moved for after this long. */
 const AUTO_MOVE_MS = 45_000;
 const ROOM_IDLE_MS = 30 * 60_000;
+const CHAT_LIMIT = 5;
+const CHAT_WINDOW_MS = 5_000;
+const REACTION_GAP_MS = 1_000;
 
 function ordinal(n: number): string {
   const teen = n % 100 >= 11 && n % 100 <= 13;
@@ -48,36 +64,60 @@ function newCode(): string {
 
 const cleanName = (n: unknown) => String(n ?? '').replace(/\s+/g, ' ').trim().slice(0, 16);
 
+const newMember = (name: string): Member => ({
+  id: randomUUID(), token: randomUUID(), name, socketId: null, disconnectedAt: null, chatTimes: [], lastReactionAt: 0,
+});
+
+const names = (list: string[]) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`);
+
 export function registerRooms(io: IO): void {
-  const nameOf = (room: Room, id: string) => room.members.find((m) => m.id === id)?.name ?? '?';
+  const nameOf = (room: Room, id: string) =>
+    room.members.find((m) => m.id === id)?.name ?? room.game?.players.find((p) => p.id === id)?.name ?? '?';
+  const connected = (room: Room) => room.members.filter((m) => m.socketId);
 
   function viewFor(room: Room, member: Member): RoomView {
     const g = room.game;
+    const now = Date.now();
+    const players = g
+      ? g.players.map((gp) => {
+          const m = room.members.find((x) => x.id === gp.id);
+          const place = g.finishOrder.indexOf(gp.id);
+          return {
+            id: gp.id, name: gp.name, connected: !!m?.socketId, isHost: gp.id === room.hostId,
+            cardCount: gp.hand.length, finished: gp.finished, place: place >= 0 ? place + 1 : null,
+          };
+        })
+      : room.members.map((m) => ({
+          id: m.id, name: m.name, connected: m.socketId !== null, isHost: m.id === room.hostId,
+          cardCount: 0, finished: false, place: null,
+        }));
     return {
       code: room.code,
       youId: member.id,
       hostId: room.hostId,
       phase: !g ? 'lobby' : g.over ? 'over' : 'playing',
-      players: (g ? g.players.map((p) => room.members.find((m) => m.id === p.id)!) : room.members).map((m) => {
-        const gp = g?.players.find((p) => p.id === m.id);
-        const place = g ? g.finishOrder.indexOf(m.id) : -1;
-        return {
-          id: m.id, name: m.name, connected: m.socketId !== null, isHost: m.id === room.hostId,
-          cardCount: gp?.hand.length ?? 0, finished: gp?.finished ?? false, place: place >= 0 ? place + 1 : null,
-        };
-      }),
+      players,
       game: g && {
         turnId: g.turnId,
         pileCount: g.pile.length,
         claimedRank: g.round.claimedRank,
+        roundStart: g.round.opener,
         lastThrow: g.round.lastThrow && { playerId: g.round.lastThrow.playerId, count: g.round.lastThrow.cards.length },
         passesInRow: g.round.passesInRow,
         hand: g.players.find((p) => p.id === member.id)?.hand ?? [],
         over: g.over,
         standings: g.standings,
-        lockMs: Math.max(0, room.lockedUntil - Date.now()),
+        lockMs: Math.max(0, room.lockedUntil - now),
+        turnMsLeft: room.turnDeadline && !g.over ? Math.max(0, room.turnDeadline - now) : null,
         deckCount: g.deckCount,
       },
+      settings: room.settings,
+      scores: [...room.scores.values()].sort((a, b) => b.points - a.points || b.wins - a.wins || a.name.localeCompare(b.name)),
+      rematch: room.rematch && {
+        msLeft: Math.max(0, room.rematch.deadline - now),
+        players: connected(room).map((m) => ({ id: m.id, name: m.name, ready: room.rematch!.ready.has(m.id) })),
+      },
+      spectating: !!g && !g.players.some((p) => p.id === member.id),
     };
   }
 
@@ -93,15 +133,117 @@ export function registerRooms(io: IO): void {
     io.to(room.code).emit('chat:message', msg);
   }
 
+  // ---------- timers: turn limit and rematch countdown ----------
+
+  function clearTimer(room: Room): void {
+    if (room.timer) clearTimeout(room.timer);
+    room.timer = null;
+    room.turnDeadline = null;
+  }
+
+  function deleteRoom(room: Room): void {
+    clearTimer(room);
+    rooms.delete(room.code);
+  }
+
+  /** Call whenever the game state moves on: restarts the turn clock, or starts the rematch countdown. */
+  function schedule(room: Room): void {
+    clearTimer(room);
+    const g = room.game;
+    if (!g) return;
+    const now = Date.now();
+    if (g.over) {
+      room.rematch ??= { deadline: Math.max(now, room.lockedUntil) + REMATCH_MS, ready: new Set() };
+      room.timer = setTimeout(() => onRematchDeadline(room), room.rematch.deadline - now);
+      room.timer.unref?.();
+      return;
+    }
+    const limit = room.settings.turnSeconds;
+    if (!limit) return;
+    room.turnDeadline = Math.max(now, room.lockedUntil) + limit * 1000;
+    const turnId = g.turnId;
+    room.timer = setTimeout(() => onTurnTimeout(room, turnId), room.turnDeadline - now);
+    room.timer.unref?.();
+  }
+
+  function onTurnTimeout(room: Room, turnId: string): void {
+    const g = room.game;
+    if (rooms.get(room.code) !== room || !g || g.over || g.turnId !== turnId) return;
+    const wait = room.lockedUntil - Date.now();
+    if (wait > 0) {
+      room.timer = setTimeout(() => onTurnTimeout(room, turnId), wait + 50);
+      return;
+    }
+    try {
+      const last = g.round.lastThrow;
+      chat(room, 'system', `${nameOf(room, turnId)} ran out of time, so they ${last ? 'pass' : 'throw their lowest card'}`);
+      applyEvents(room, g.autoMove(turnId));
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  function onRematchDeadline(room: Room): void {
+    if (rooms.get(room.code) !== room || !room.game?.over || !room.rematch) return;
+    const ready = connected(room).filter((m) => room.rematch!.ready.has(m.id));
+    if (ready.length >= MIN_PLAYERS) return startRematch(room);
+    backToLobby(room, `Not enough players for another game (need ${MIN_PLAYERS}), so everyone is back in the lobby.`);
+  }
+
+  // ---------- starting, ending and scoring games ----------
+
+  function startGame(room: Room, players: Member[]): void {
+    const { decks, challengeLastCards } = room.settings;
+    room.game = new BluffGame(players.map((m) => ({ id: m.id, name: m.name })), {
+      deckCount: decks === 'auto' ? undefined : decks,
+      challengeLastCards,
+    });
+    room.rematch = null;
+    room.lockedUntil = Date.now() + DEAL_LOCK_MS;
+    const g = room.game;
+    io.to(room.code).emit('game:dealt', { order: g.players.map((p) => p.id), total: 52 * g.deckCount, deckCount: g.deckCount });
+    chat(room, 'system', `Shuffling ${g.deckCount === 2 ? 'two decks' : 'the deck'}… ${nameOf(room, g.turnId)} goes first.`);
+    schedule(room);
+    broadcast(room);
+  }
+
+  function startRematch(room: Room): void {
+    const ready = room.rematch!.ready;
+    room.members = connected(room); // offline players drop out of the room
+    const players = room.members.filter((m) => ready.has(m.id));
+    const watching = room.members.filter((m) => !ready.has(m.id)).map((m) => m.name);
+    if (watching.length) chat(room, 'system', `${names(watching)} ${watching.length > 1 ? 'are' : 'is'} watching this game.`);
+    startGame(room, players);
+  }
+
+  function backToLobby(room: Room, message: string): void {
+    clearTimer(room);
+    room.game = null;
+    room.rematch = null;
+    room.members = connected(room);
+    if (room.members.length === 0) return deleteRoom(room);
+    if (!room.members.some((m) => m.id === room.hostId)) room.hostId = room.members[0]!.id;
+    chat(room, 'system', message);
+    broadcast(room);
+  }
+
+  function recordScores(room: Room, standings: Standing[]): void {
+    const n = standings.length;
+    for (const s of standings) {
+      const row = room.scores.get(s.playerId) ?? { playerId: s.playerId, name: s.name, games: 0, wins: 0, points: 0 };
+      row.name = s.name;
+      row.games++;
+      if (s.place === 1) row.wins++;
+      row.points += n - s.place;
+      room.scores.set(s.playerId, row);
+    }
+  }
+
   function applyEvents(room: Room, events: GameEvent[]): void {
     for (const e of events) {
       switch (e.type) {
         case 'thrown':
           io.to(room.code).emit('game:thrown', e);
-          chat(room, 'claim', `${nameOf(room, e.playerId)} threw ${e.count} × ${rankPlural(e.rank, e.count)}`);
-          break;
-        case 'passed':
-          chat(room, 'system', `${nameOf(room, e.playerId)} passed`);
           break;
         case 'discarded':
           room.lockedUntil = Date.now() + DISCARD_LOCK_MS;
@@ -123,28 +265,31 @@ export function registerRooms(io: IO): void {
           chat(room, 'alert', `🎉 ${nameOf(room, e.playerId)} finished ${ordinal(e.place)}!`);
           break;
         case 'over':
+          recordScores(room, e.standings);
           io.to(room.code).emit('game:over', { standings: e.standings });
-          chat(room, 'alert', 'Game over! Only two players are left.');
+          chat(room, 'alert', `Game over! Only two players are left. Tap Play again within ${REMATCH_MS / 1000} seconds for another game.`);
           break;
       }
     }
+    schedule(room);
     broadcast(room);
   }
 
-  function leaveRoom(room: Room, member: Member): void {
+  function leaveRoom(room: Room, member: Member, message = `${member.name} left`): void {
     room.members = room.members.filter((m) => m.id !== member.id);
-    if (room.members.length === 0) return void rooms.delete(room.code);
-    if (room.hostId === member.id) room.hostId = room.members[0]!.id;
-    chat(room, 'system', `${member.name} left`);
+    room.rematch?.ready.delete(member.id);
+    if (room.members.length === 0) return deleteRoom(room);
+    if (room.hostId === member.id) room.hostId = (room.members.find((m) => m.socketId) ?? room.members[0]!).id;
+    chat(room, 'system', message);
     broadcast(room);
   }
 
-  // Housekeeping: drop lobby ghosts, auto-move for disconnected players, delete idle rooms.
+  // Housekeeping: drop lobby ghosts, move for disconnected players when there is no turn limit, delete idle rooms.
   setInterval(() => {
     const now = Date.now();
     for (const room of rooms.values()) {
       if (room.members.every((m) => !m.socketId) && now - room.lastActivity > ROOM_IDLE_MS) {
-        rooms.delete(room.code);
+        deleteRoom(room);
         continue;
       }
       if (!room.game) {
@@ -153,7 +298,7 @@ export function registerRooms(io: IO): void {
         continue;
       }
       const g = room.game;
-      if (g.over || now < room.lockedUntil) continue;
+      if (g.over || now < room.lockedUntil || room.settings.turnSeconds) continue;
       const turn = room.members.find((m) => m.id === g.turnId);
       if (turn?.disconnectedAt && now - turn.disconnectedAt > AUTO_MOVE_MS) {
         try {
@@ -169,10 +314,28 @@ export function registerRooms(io: IO): void {
     let room: Room | null = null;
     let me: Member | null = null;
 
+    /** This socket's room and member, or null if it was removed, kicked or replaced by a newer tab. */
+    const here = (): { r: Room; m: Member } | null =>
+      room && me && me.socketId === socket.id && room.members.includes(me) && rooms.get(room.code) === room
+        ? { r: room, m: me }
+        : null;
+
     const fail = (ack: ((r: Ack) => void) | undefined, err: unknown) => {
       const error = err instanceof GameError ? err.message : err instanceof Error ? err.message : 'Something went wrong';
       if (!(err instanceof GameError)) console.error(err);
       if (typeof ack === 'function') ack({ ok: false, error });
+    };
+
+    /** Runs fn for the host only; fn throws GameError to refuse. */
+    const asHost = (ack: (r: Ack) => void, fn: (r: Room, m: Member) => void) => {
+      try {
+        const h = here();
+        if (!h) throw new GameError('You are not in a room');
+        if (h.r.hostId !== h.m.id) throw new GameError('Only the host can do that');
+        fn(h.r, h.m);
+      } catch (err) {
+        fail(ack, err);
+      }
     };
 
     function attach(r: Room, m: Member): void {
@@ -188,8 +351,11 @@ export function registerRooms(io: IO): void {
     socket.on('room:create', (p, ack) => {
       const name = cleanName(p?.name);
       if (!name) return ack({ ok: false, error: 'Enter your name' });
-      const m: Member = { id: randomUUID(), token: randomUUID(), name, socketId: null, disconnectedAt: null };
-      const r: Room = { code: newCode(), hostId: m.id, members: [m], game: null, chat: [], lockedUntil: 0, lastActivity: Date.now() };
+      const m = newMember(name);
+      const r: Room = {
+        code: newCode(), hostId: m.id, members: [m], game: null, chat: [], lockedUntil: 0, lastActivity: Date.now(),
+        settings: { ...DEFAULT_SETTINGS }, scores: new Map(), turnDeadline: null, timer: null, rematch: null,
+      };
       rooms.set(r.code, r);
       attach(r, m);
       chat(r, 'system', `${name} created the room`);
@@ -210,88 +376,158 @@ export function registerRooms(io: IO): void {
       }
       const name = cleanName(p?.name);
       if (!name) return ack({ ok: false, error: 'Enter your name' });
-      if (r.game && !r.game.over) return ack({ ok: false, error: 'A game is in progress in this room' });
       if (r.members.length >= MAX_PLAYERS) return ack({ ok: false, error: 'Room is full' });
-      if (r.members.some((m) => m.name.toLowerCase() === name.toLowerCase()))
+      const taken = [...r.members.map((m) => m.name), ...(r.game?.players.map((gp) => gp.name) ?? [])];
+      if (taken.some((n) => n.toLowerCase() === name.toLowerCase()))
         return ack({ ok: false, error: 'That name is taken in this room' });
-      const m: Member = { id: randomUUID(), token: randomUUID(), name, socketId: null, disconnectedAt: null };
+      const m = newMember(name);
       r.members.push(m);
-      if (r.game?.over) r.game = null; // joining after a finished game returns the room to the lobby
       attach(r, m);
-      chat(r, 'system', `${name} joined`);
+      // During a game, newcomers watch and can join the next one.
+      chat(r, 'system', r.game && !r.game.over ? `${name} joined and is watching until the next game` : `${name} joined`);
       ack({ ok: true, code, token: m.token, playerId: m.id });
       broadcast(r);
     });
 
     socket.on('room:leave', () => {
-      if (!room || !me) return;
-      const [r, m] = [room, me];
+      const h = here();
+      if (!h) return;
+      const { r, m } = h;
       void socket.leave(r.code);
       room = me = null;
-      if (r.game && !r.game.over) {
+      const inGame = r.game && !r.game.over && r.game.players.some((gp) => gp.id === m.id);
+      if (inGame) {
+        // Keep their seat so the game can go on; their turns get moved for them.
         m.socketId = null;
         m.disconnectedAt = Date.now();
         broadcast(r);
       } else leaveRoom(r, m);
     });
 
+    socket.on('room:kick', (p, ack) =>
+      asHost(ack, (r, host) => {
+        if (r.game) throw new GameError('You can only remove players in the lobby');
+        const target = r.members.find((m) => m.id === p?.playerId);
+        if (!target) throw new GameError('That player is not in the room');
+        if (target.id === host.id) throw new GameError("You can't remove yourself");
+        if (target.socketId) {
+          const s = io.sockets.sockets.get(target.socketId);
+          s?.emit('room:kicked', { reason: 'The host removed you from the room' });
+          void s?.leave(r.code);
+        }
+        ack({ ok: true });
+        leaveRoom(r, target, `${host.name} removed ${target.name}`);
+      }));
+
+    socket.on('room:settings', (p, ack) =>
+      asHost(ack, (r) => {
+        if (r.game && !r.game.over) throw new GameError('Change the settings between games');
+        const next = { ...r.settings };
+        if (p?.turnSeconds !== undefined) {
+          if (!TURN_LIMITS.includes(p.turnSeconds as TurnLimit)) throw new GameError('Invalid turn limit');
+          next.turnSeconds = p.turnSeconds;
+        }
+        if (p?.decks !== undefined) {
+          if (p.decks !== 'auto' && p.decks !== 1 && p.decks !== 2) throw new GameError('Invalid deck count');
+          next.decks = p.decks;
+        }
+        if (p?.challengeLastCards !== undefined) next.challengeLastCards = !!p.challengeLastCards;
+        r.settings = next;
+        ack({ ok: true });
+        broadcast(r);
+      }));
+
     const withGame = (ack: (r: Ack) => void, fn: (r: Room, m: Member, g: BluffGame) => GameEvent[]) => {
       try {
-        if (!room || !me) throw new GameError('You are not in a room');
-        if (!room.game) throw new GameError('The game has not started');
-        if (Date.now() < room.lockedUntil) throw new GameError('Hold on, the cards are still moving');
-        const events = fn(room, me, room.game);
+        const h = here();
+        if (!h) throw new GameError('You are not in a room');
+        if (!h.r.game) throw new GameError('The game has not started');
+        if (Date.now() < h.r.lockedUntil) throw new GameError('Hold on, the cards are still moving');
+        const events = fn(h.r, h.m, h.r.game);
         ack({ ok: true });
-        applyEvents(room, events);
+        applyEvents(h.r, events);
       } catch (err) {
         fail(ack, err);
       }
     };
 
-    socket.on('game:start', (ack) => {
-      try {
-        if (!room || !me) throw new GameError('You are not in a room');
-        if (room.hostId !== me.id) throw new GameError('Only the host can start');
-        if (room.game && !room.game.over) throw new GameError('Already playing');
-        const present = room.members.filter((m) => m.socketId);
+    socket.on('game:start', (ack) =>
+      asHost(ack, (r) => {
+        if (r.game && !r.game.over) throw new GameError('Already playing');
+        const present = connected(r);
         if (present.length < MIN_PLAYERS) throw new GameError(`Need at least ${MIN_PLAYERS} players`);
-        room.members = present; // players who left the lobby do not get dealt in
-        room.game = new BluffGame(present.map((m) => ({ id: m.id, name: m.name })));
-        room.lockedUntil = Date.now() + DEAL_LOCK_MS;
+        r.members = present; // players who left the lobby do not get dealt in
         ack({ ok: true });
-        const g = room.game;
-        io.to(room.code).emit('game:dealt', { order: g.players.map((p) => p.id), total: 52 * g.deckCount, deckCount: g.deckCount });
-        chat(room, 'system', `Shuffling ${g.deckCount === 2 ? 'two decks' : 'the deck'}… ${nameOf(room, g.turnId)} goes first.`);
-        broadcast(room);
+        startGame(r, present);
+      }));
+
+    socket.on('game:restart', (ack) =>
+      asHost(ack, (r) => {
+        if (r.game && !r.game.over) throw new GameError('The game is still going');
+        ack({ ok: true });
+        backToLobby(r, 'Back to the lobby');
+      }));
+
+    socket.on('game:rematch', (p, ack) => {
+      try {
+        const h = here();
+        if (!h) throw new GameError('You are not in a room');
+        const { r, m } = h;
+        if (!r.game?.over || !r.rematch) throw new GameError('There is no game to join right now');
+        if (p?.ready) r.rematch.ready.add(m.id);
+        else r.rematch.ready.delete(m.id);
+        ack({ ok: true });
+        const present = connected(r);
+        const allIn = present.length >= MIN_PLAYERS && present.every((x) => r.rematch!.ready.has(x.id));
+        if (allIn) startRematch(r);
+        else broadcast(r);
       } catch (err) {
         fail(ack, err);
       }
     });
 
-    socket.on('game:restart', (ack) => {
-      if (!room || !me || room.hostId !== me.id) return fail(ack, new GameError('Only the host can do that'));
-      if (room.game && !room.game.over) return fail(ack, new GameError('The game is still going'));
-      room.game = null;
-      room.members = room.members.filter((m) => m.socketId);
-      ack({ ok: true });
-      chat(room, 'system', 'Back to the lobby');
-      broadcast(room);
-    });
+    socket.on('game:rematchNow', (ack) =>
+      asHost(ack, (r) => {
+        if (!r.game?.over || !r.rematch) throw new GameError('There is no game to start right now');
+        const ready = connected(r).filter((m) => r.rematch!.ready.has(m.id)).length;
+        if (ready < MIN_PLAYERS) throw new GameError(`Need at least ${MIN_PLAYERS} players in`);
+        ack({ ok: true });
+        startRematch(r);
+      }));
 
     socket.on('game:throw', (p, ack) =>
       withGame(ack, (_r, m, g) => g.throwCards(m.id, Array.isArray(p?.cardIds) ? p.cardIds.map(String) : [], p?.rank)));
     socket.on('game:pass', (ack) => withGame(ack, (_r, m, g) => g.pass(m.id)));
     socket.on('game:bluff', (ack) => withGame(ack, (_r, m, g) => g.callBluff(m.id)));
 
-    socket.on('chat:send', (text) => {
+    socket.on('chat:send', (text, ack) => {
+      const reply = (r: Ack) => { if (typeof ack === 'function') ack(r); };
+      const h = here();
       const t = String(text ?? '').trim().slice(0, 300);
-      if (room && me && t) chat(room, 'user', t, me);
+      if (!h || !t) return reply({ ok: false, error: 'Message not sent' });
+      const now = Date.now();
+      h.m.chatTimes = h.m.chatTimes.filter((at) => now - at < CHAT_WINDOW_MS);
+      if (h.m.chatTimes.length >= CHAT_LIMIT)
+        return reply({ ok: false, error: `Slow down: up to ${CHAT_LIMIT} messages every ${CHAT_WINDOW_MS / 1000} seconds` });
+      h.m.chatTimes.push(now);
+      chat(h.r, 'user', t, h.m);
+      reply({ ok: true });
+    });
+
+    socket.on('room:react', (emoji) => {
+      const h = here();
+      if (!h || !REACTIONS.includes(emoji as Reaction)) return;
+      const now = Date.now();
+      if (now - h.m.lastReactionAt < REACTION_GAP_MS) return;
+      h.m.lastReactionAt = now;
+      io.to(h.r.code).emit('room:reaction', { id: randomUUID(), playerId: h.m.id, name: h.m.name, emoji: emoji as Reaction });
     });
 
     socket.on('disconnect', () => {
       if (!room || !me || me.socketId !== socket.id) return;
       me.socketId = null;
       me.disconnectedAt = Date.now();
+      room.rematch?.ready.delete(me.id);
       broadcast(room);
     });
   });

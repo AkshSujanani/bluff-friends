@@ -4,6 +4,9 @@ import { RANKS, RANK_NAMES, rankPlural, type Rank } from '../../shared/types';
 interface Props {
   myTurn: boolean;
   finished: boolean;
+  spectating: boolean;
+  /** Seconds left in the current turn, or null with no turn limit. */
+  secondsLeft: number | null;
   turnName: string;
   claimedRank: Rank | null;
   chosenRank: Rank | null;
@@ -20,18 +23,26 @@ interface Props {
 export function ClaimBar(p: Props) {
   const rank = p.claimedRank ?? p.chosenRank;
   const canThrow = p.myTurn && !p.locked && p.selectedCount > 0 && rank !== null;
+  const clock = p.secondsLeft !== null && (
+    <span className={`turn-clock ${p.secondsLeft <= 10 ? 'low' : ''}`}>⏱ {p.secondsLeft}s</span>
+  );
 
   return (
     <div className="claim-bar">
       <div className="claim-row">
-        {p.finished ? (
+        {p.spectating ? (
+          <span className="status">You're watching this game. You can join the next one. {clock}</span>
+        ) : p.finished ? (
           <span className="status">You're out of cards. Watching the rest of the game.</span>
         ) : p.myTurn ? (
-          <motion.span className="status your-turn" animate={{ opacity: [0.7, 1, 0.7] }} transition={{ repeat: Infinity, duration: 1.6 }}>
-            Your turn{p.claimedRank ? `: throw ${RANK_NAMES[p.claimedRank]}s or pass` : ': you start this round, so pick a rank'}
-          </motion.span>
+          <>
+            <motion.span className="status your-turn" animate={{ opacity: [0.7, 1, 0.7] }} transition={{ repeat: Infinity, duration: 1.6 }}>
+              Your turn{p.claimedRank ? `: throw ${RANK_NAMES[p.claimedRank]}s or pass` : ': you start this round, so pick a rank'}
+            </motion.span>
+            {clock}
+          </>
         ) : (
-          <span className="status">Waiting for {p.turnName}…</span>
+          <span className="status">Waiting for {p.turnName}… {clock}</span>
         )}
 
         <AnimatePresence>

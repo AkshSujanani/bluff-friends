@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'framer-motion';
 import type { ChatMessage } from '../../shared/types';
 import { colorFor } from '../layout';
 
-export function ChatFeed({ messages, youId, onSend }: { messages: ChatMessage[]; youId: string; onSend: (t: string) => void }) {
+export interface RoundLog {
+  /** e.g. "Aksh started: 2 × Kings" */
+  start: string;
+  /** e.g. "Bea put 3 × Kings"; null until someone follows the opener */
+  last: string | null;
+}
+
+export function ChatFeed({ messages, youId, onSend, round }: {
+  messages: ChatMessage[]; youId: string; onSend: (t: string) => Promise<boolean>; round?: RoundLog | null;
+}) {
   const [text, setText] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -15,6 +24,20 @@ export function ChatFeed({ messages, youId, onSend }: { messages: ChatMessage[];
   return (
     <div className="chat">
       <div className="chat-title">Table talk</div>
+      <AnimatePresence initial={false}>
+        {round && (
+          <motion.div className="round-log" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}>
+            <div className="round-log-line"><span className="round-log-label">Round start</span>{round.start}</div>
+            <AnimatePresence mode="wait" initial={false}>
+              {round.last && (
+                <motion.div key={round.last} className="round-log-line last" initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 6 }}>
+                  <span className="round-log-label">Last throw</span>{round.last}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <div className="chat-list" ref={listRef}>
         {messages.map((m) => (
           <motion.div
@@ -37,8 +60,10 @@ export function ChatFeed({ messages, youId, onSend }: { messages: ChatMessage[];
         className="chat-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim()) onSend(text.trim());
+          const t = text.trim();
           setText('');
+          // Put the message back if it wasn't sent (e.g. the rate limit), so it isn't lost.
+          if (t) void onSend(t).then((ok) => { if (!ok) setText((cur) => cur || t); });
         }}
       >
         <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Say something…" maxLength={300} />

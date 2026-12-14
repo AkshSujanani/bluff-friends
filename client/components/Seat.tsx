@@ -4,7 +4,9 @@ import { colorFor, type Pt } from '../layout';
 
 const MEDALS = ['🥇', '🥈', '🥉'];
 
-export function Seat({ player, pos, active, compact }: { player: PublicPlayer; pos: Pt; active: boolean; compact: boolean }) {
+export function Seat({ player, pos, active, compact, secondsLeft }: {
+  player: PublicPlayer; pos: Pt; active: boolean; compact: boolean; secondsLeft: number | null;
+}) {
   const backs = Math.min(player.cardCount, 6);
   return (
     <div
@@ -31,6 +33,7 @@ export function Seat({ player, pos, active, compact }: { player: PublicPlayer; p
         </div>
       )}
       {!player.connected && <div className="seat-offline">offline</div>}
+      {active && secondsLeft !== null && <div className={`seat-timer ${secondsLeft <= 10 ? 'low' : ''}`}>⏱ {secondsLeft}s</div>}
     </div>
   );
 }

@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { rankPlural, type Card, type DealtEvent, type PublicPlayer, type RevealEvent, type Standing } from '../../shared/types';
+import {
+  MIN_PLAYERS, rankPlural,
+  type Card, type DealtEvent, type PublicPlayer, type RematchView, type RevealEvent, type RoomSettings, type ScoreRow, type Standing,
+} from '../../shared/types';
 import { PlayingCard } from './Card';
+import { Settings } from './Lobby';
+import { Scores } from './Scores';
 import { jitter, type Pt, type TableGeo } from '../layout';
+import { useSecondsLeft } from '../hooks';
 
 /** Calls fn once after ms, even if the parent re-renders with a new fn. */
 function useTimeout(fn: () => void, ms: number) {
@@ -226,7 +232,7 @@ export function RevealOverlay({ e, geo, cw, players, youId, onDone }: {
           <motion.div
             key={card.id}
             className="flying reveal-card"
-            style={{ zIndex: 20 + i }}
+            style={{ zIndex: 60 + i }}
             initial={{ x: geo.pile.x - big / 2, y: geo.pile.y - bigH / 2, rotate: jitter(i) * 20 }}
             animate={
               sweeping
@@ -303,9 +309,16 @@ export function Confetti({ w, h }: { w: number; h: number }) {
 
 const MEDALS = ['🥇', '🥈', '🥉'];
 
-export function GameOver({ standings, youId, isHost, onRestart, onLeave }: {
-  standings: Standing[]; youId: string; isHost: boolean; onRestart: () => void; onLeave: () => void;
+export function GameOver({ standings, youId, isHost, rematch, scores, settings, onReady, onStartNow, onLobby, onSettings, onLeave }: {
+  standings: Standing[]; youId: string; isHost: boolean; rematch: RematchView | null; scores: ScoreRow[]; settings: RoomSettings;
+  onReady: (ready: boolean) => void; onStartNow: () => void; onLobby: () => void;
+  onSettings: (p: Partial<RoomSettings>) => void; onLeave: () => void;
 }) {
+  const secs = useSecondsLeft(rematch?.msLeft);
+  const players = rematch?.players ?? [];
+  const inCount = players.filter((p) => p.ready).length;
+  const imIn = players.some((p) => p.id === youId && p.ready);
+  const enough = inCount >= MIN_PLAYERS;
   return (
     <motion.div className="modal-back" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
       <motion.div className="modal" initial={{ scale: 0.8, y: 40 }} animate={{ scale: 1, y: 0 }} transition={{ type: 'spring', stiffness: 260, damping: 20 }}>
@@ -326,8 +339,44 @@ export function GameOver({ standings, youId, isHost, onRestart, onLeave }: {
             </motion.li>
           ))}
         </ol>
+
+        {rematch && (
+          <div className="rematch">
+            <div className="rematch-head">
+              <b>Next game</b>
+              <span className={`rematch-clock ${secs !== null && secs <= 10 ? 'low' : ''}`}>
+                {secs !== null && `0:${String(secs).padStart(2, '0')}`}
+              </span>
+            </div>
+            <div className="rematch-players">
+              {players.map((p) => (
+                <span key={p.id} className={`rematch-chip ${p.ready ? 'in' : ''}`}>{p.ready ? '✓ ' : ''}{p.name}</span>
+              ))}
+            </div>
+            <p className="muted rematch-note">
+              {enough
+                ? `Deals when everyone is in, or when the timer ends with ${inCount} players.`
+                : `Needs ${MIN_PLAYERS - inCount} more to tap Play again, or everyone goes back to the lobby.`}
+            </p>
+            <div className="row">
+              <motion.button className={`btn ${imIn ? 'btn-pass' : 'btn-big'}`} whileTap={{ scale: 0.95 }} onClick={() => onReady(!imIn)}>
+                {imIn ? "I'm out" : 'Play again'}
+              </motion.button>
+              {isHost && <button className="btn" disabled={!enough} onClick={onStartNow}>Deal now ({inCount})</button>}
+            </div>
+          </div>
+        )}
+
+        {isHost && (
+          <details className="next-settings">
+            <summary>Settings for the next game</summary>
+            <Settings settings={settings} present={inCount || players.length} editable onChange={onSettings} />
+          </details>
+        )}
+        <Scores scores={scores} youId={youId} />
+
         <div className="row">
-          {isHost ? <button className="btn" onClick={onRestart}>Back to lobby</button> : <span className="muted">Waiting for the host…</span>}
+          {isHost && <button className="btn btn-pass" onClick={onLobby}>Back to lobby</button>}
           <button className="btn btn-pass" onClick={onLeave}>Leave room</button>
         </div>
       </motion.div>

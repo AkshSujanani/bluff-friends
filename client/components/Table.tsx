@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { socket } from '../socket';
-import { rankPlural, RANK_NAMES, type Card, type DealtEvent, type Rank, type RevealEvent, type RoomView } from '../../shared/types';
+import {
+  maxThrowFor, rankPlural, RANK_NAMES,
+  type Card, type DealtEvent, type Rank, type ReactionEvent, type RevealEvent, type RoomView,
+} from '../../shared/types';
 import { computeLayout, jitter, useSize, type TableGeo } from '../layout';
+import { cue } from '../feedback';
+import { useSecondsLeft } from '../hooks';
 import { Seat } from './Seat';
 import { Hand } from './Hand';
 import { ClaimBar } from './ClaimBar';
@@ -41,6 +46,8 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
   const [confetti, setConfetti] = useState(0);
   const [lockUntil, setLockUntil] = useState(0);
   const [, forceTick] = useState(0);
+  const [reactions, setReactions] = useState<ReactionEvent[]>([]);
+  const secondsLeft = useSecondsLeft(g.over ? null : g.turnMsLeft);
 
   const cardEls = useRef(new Map<string, HTMLDivElement>());
   const pendingThrow = useRef<{ rects: Map<string, DOMRect>; cards: Card[] } | null>(null);
@@ -70,7 +77,10 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
   // Confetti when the game ends or when you finish.
   const wasFinished = useRef(me?.finished ?? false);
   useEffect(() => {
-    if (me?.finished && !wasFinished.current) setConfetti((n) => n + 1);
+    if (me?.finished && !wasFinished.current) {
+      setConfetti((n) => n + 1);
+      cue('finish');
+    }
     wasFinished.current = me?.finished ?? false;
   }, [me?.finished]);
 
@@ -115,6 +125,7 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
     };
 
     const onReveal = (e: RevealEvent) => {
+      cue(e.loserId === view.youId ? 'lose' : 'reveal');
       setFlights([]);
       setInFlight(0);
       setReveal(e);
@@ -138,6 +149,13 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
 
     const onOver = () => setConfetti((n) => n + 1);
 
+    const onReaction = (r: ReactionEvent) => {
+      if (r.playerId !== view.youId) cue('pop');
+      setReactions((cur) => [...cur.slice(-11), r]);
+      setTimeout(() => setReactions((cur) => cur.filter((x) => x.id !== r.id)), 2400);
+    };
+
+    socket.on('room:reaction', onReaction);
     socket.on('game:thrown', onThrown);
     socket.on('game:reveal', onReveal);
     socket.on('game:discarded', onDiscarded);
@@ -147,6 +165,7 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
       socket.off('game:reveal', onReveal);
       socket.off('game:discarded', onDiscarded);
       socket.off('game:over', onOver);
+      socket.off('room:reaction', onReaction);
     };
   }, [view.youId, addFlights]);
 
@@ -175,11 +194,16 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
     });
   };
 
-  const toggle = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const maxThrow = maxThrowFor(g.deckCount);
+  const toggle = (id: string) => {
+    if (selected.includes(id)) return setSelected(selected.filter((x) => x !== id));
+    if (selected.length >= maxThrow) return onToast(`You can put at most ${maxThrow} cards at a time`);
+    setSelected([...selected, id]);
+  };
   const selectRank = (id: string) => {
     const rank = g.hand.find((c) => c.id === id)?.rank;
-    const same = g.hand.filter((c) => c.rank === rank).map((c) => c.id);
-    setSelected((s) => [...new Set([...s, ...same])]);
+    const same = g.hand.filter((c) => c.rank === rank && !selected.includes(c.id)).map((c) => c.id);
+    setSelected([...selected, ...same].slice(0, Math.max(selected.length, maxThrow)));
   };
   const registerEl = useCallback((id: string, el: HTMLDivElement | null) => {
     if (el) cardEls.current.set(id, el);
@@ -190,8 +214,23 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
   const nameOf = (id: string) => view.players.find((p) => p.id === id)?.name ?? '?';
   const myTurn = g.turnId === view.youId && !g.over;
   const last = g.lastThrow;
-  const canBluff = !!last && last.playerId !== view.youId && !me?.finished && !g.over;
+  const lastThrower = last && view.players.find((p) => p.id === last.playerId);
+  // A finished player's last throw already stood, so it can't be challenged.
+  const canBluff = myTurn && !!last && last.playerId !== view.youId && !me?.finished && !lastThrower?.finished;
   const displayPile = Math.max(0, g.pileCount - inFlight);
+
+  // Sound/vibration when your turn starts, and ticks as your time runs out.
+  const wasMyTurn = useRef(myTurn);
+  useEffect(() => {
+    if (myTurn && !wasMyTurn.current) cue('turn');
+    wasMyTurn.current = myTurn;
+  }, [myTurn]);
+  const lastTick = useRef<number | null>(null);
+  useEffect(() => {
+    if (!myTurn || secondsLeft === null || locked) return void (lastTick.current = null);
+    if (secondsLeft !== lastTick.current && (secondsLeft === 10 || (secondsLeft <= 5 && secondsLeft > 0))) cue('tick');
+    lastTick.current = secondsLeft;
+  }, [myTurn, secondsLeft, locked]);
   const ready = w > 0;
 
   return (
@@ -201,7 +240,14 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
       {ready && (
         <>
           {view.players.filter((p) => p.id !== view.youId).map((p) => (
-            <Seat key={p.id} player={p} pos={geo.seats[p.id]!} active={p.id === g.turnId && !g.over} compact={w < 640} />
+            <Seat
+              key={p.id}
+              player={p}
+              pos={geo.seats[p.id]!}
+              active={p.id === g.turnId && !g.over}
+              compact={w < 640}
+              secondsLeft={p.id === g.turnId && !locked ? secondsLeft : null}
+            />
           ))}
 
           <div className="round-info" style={{ left: geo.pile.x, top: geo.pile.y - cw * 1.4 * 0.5 - 56 }}>
@@ -233,6 +279,8 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
             <ClaimBar
               myTurn={myTurn}
               finished={!!me?.finished}
+              spectating={view.spectating}
+              secondsLeft={g.over || locked ? null : secondsLeft}
               turnName={nameOf(g.turnId)}
               claimedRank={g.claimedRank}
               chosenRank={chosenRank}
@@ -249,6 +297,7 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
               <Hand
                 cards={g.hand}
                 selected={selected}
+                maxSelect={maxThrow}
                 onToggle={toggle}
                 onSelectRank={selectRank}
                 width={w}
@@ -279,12 +328,39 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
             <RevealOverlay e={reveal} geo={geo} cw={cw} players={view.players} youId={view.youId} onDone={() => setReveal(null)} />
           )}
           {confetti > 0 && <Confetti key={confetti} w={w} h={h} />}
+
+          <AnimatePresence>
+            {reactions.map((r) => {
+              const seat = geo.seats[r.playerId];
+              // Your own reactions rise from above your hand; anyone without a seat (watching) shows at the top.
+              const pos = r.playerId === view.youId ? { x: w / 2, y: h - handH - 10 } : seat ?? { x: w / 2, y: 60 };
+              return (
+                <motion.div
+                  key={r.id}
+                  className="reaction"
+                  style={{ left: pos.x, top: pos.y }}
+                  initial={{ opacity: 0, scale: 0.4, y: 0 }}
+                  animate={{ opacity: [0, 1, 1, 0], scale: [0.4, 1.4, 1.2, 1], y: -70 }}
+                  transition={{ duration: 2.2, times: [0, 0.15, 0.7, 1] }}
+                >
+                  {r.emoji}
+                  {!seat && r.playerId !== view.youId && <small>{r.name}</small>}
+                </motion.div>
+              );
+            })}
+          </AnimatePresence>
           {g.over && g.standings && !reveal && (
             <GameOver
               standings={g.standings}
               youId={view.youId}
               isHost={view.hostId === view.youId}
-              onRestart={() => socket.emit('game:restart', ack)}
+              rematch={view.rematch}
+              scores={view.scores}
+              settings={view.settings}
+              onReady={(ready) => socket.emit('game:rematch', { ready }, ack)}
+              onStartNow={() => socket.emit('game:rematchNow', ack)}
+              onLobby={() => socket.emit('game:restart', ack)}
+              onSettings={(p) => socket.emit('room:settings', p, ack)}
               onLeave={onLeave}
             />
           )}
