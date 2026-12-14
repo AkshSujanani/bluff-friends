@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { socket } from '../socket';
 import {
   maxThrowFor, rankPlural, RANK_NAMES,
-  type Card, type DealtEvent, type Rank, type ReactionEvent, type RevealEvent, type RoomView,
+  type Card, type DealtEvent, type Rank, type ReactionEvent, type RevealEvent, type RoomView, type SetRemovedEvent,
 } from '../../shared/types';
 import { computeLayout, jitter, useSize, type TableGeo } from '../layout';
 import { cue } from '../feedback';
@@ -147,6 +147,24 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
       }));
     };
 
+    // A full set leaves the game from a player's hand: its cards fly off the table from their seat.
+    const onSetRemoved = (e: SetRemovedEvent) => {
+      const geo = geoRef.current;
+      const seat = geo.seats[e.playerId] ?? geo.pile;
+      cue('reveal');
+      addFlights(Array.from({ length: Math.min(e.count, 8) }, (_, i) => {
+        const seed = ++flightSeq;
+        return {
+          id: `s${seed}`,
+          from: { x: seat.x + jitter(seed) * 12, y: seat.y, rot: jitter(seed + 1) * 30 },
+          to: { x: geo.w + 80, y: seat.y - 40 + jitter(seed + 2) * 60, rot: 90 },
+          delay: i * 0.08,
+          duration: 0.8,
+          fadeOut: true,
+        };
+      }));
+    };
+
     const onOver = () => setConfetti((n) => n + 1);
 
     const onReaction = (r: ReactionEvent) => {
@@ -159,11 +177,13 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
     socket.on('game:thrown', onThrown);
     socket.on('game:reveal', onReveal);
     socket.on('game:discarded', onDiscarded);
+    socket.on('game:setRemoved', onSetRemoved);
     socket.on('game:over', onOver);
     return () => {
       socket.off('game:thrown', onThrown);
       socket.off('game:reveal', onReveal);
       socket.off('game:discarded', onDiscarded);
+      socket.off('game:setRemoved', onSetRemoved);
       socket.off('game:over', onOver);
       socket.off('room:reaction', onReaction);
     };
@@ -273,6 +293,7 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
                 {last.playerId === view.youId ? 'You' : nameOf(last.playerId)} claimed {last.count} × {RANK_NAMES[g.claimedRank]}
               </span>
             )}
+            {g.outRanks.length > 0 && <span className="out-ranks">Out of play: {g.outRanks.join(', ')}</span>}
           </div>
 
           <div className="bottom" style={{ height: handH }}>
@@ -283,10 +304,13 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
               secondsLeft={g.over || locked ? null : secondsLeft}
               turnName={nameOf(g.turnId)}
               claimedRank={g.claimedRank}
+              ranks={g.ranks}
+              outRanks={g.outRanks}
               chosenRank={chosenRank}
               onChooseRank={setChosenRank}
               selectedCount={selected.length}
               canPass={!!last}
+              passesLeft={me?.passesLeft ?? null}
               bluffTarget={canBluff ? { name: nameOf(last!.playerId), count: last!.count } : null}
               locked={locked}
               onThrow={doThrow}

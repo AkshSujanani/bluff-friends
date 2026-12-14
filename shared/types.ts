@@ -31,6 +31,18 @@ export const MAX_PLAYERS = 12;
 export const CARDS_PER_RANK = 4;
 export const maxThrowFor = (deckCount: number): number => CARDS_PER_RANK * deckCount;
 
+/** Deck compositions the host can pick: full 52, or short decks that keep the Ace and the top ranks. */
+export const DECK_SIZES = [52, 36, 32, 24] as const;
+export type DeckSize = (typeof DECK_SIZES)[number];
+const LOWEST_RANK: Record<DeckSize, Rank> = { 52: '2', 36: '6', 32: '7', 24: '9' };
+/** The ranks in a deck of this size, in RANKS order. */
+export function ranksForDeck(size: DeckSize): Rank[] {
+  const from = RANKS.indexOf(LOWEST_RANK[size]);
+  return RANKS.filter((r, i) => r === 'A' || i >= from);
+}
+export const deckSizeLabel = (size: DeckSize): string =>
+  size === 52 ? '52 cards (full)' : `${size} cards (${LOWEST_RANK[size]}–A)`;
+
 /** 1 deck for 3–6 players, 2 decks for 7+. */
 export const decksFor = (players: number): number => (players <= 6 ? 1 : 2);
 
@@ -45,15 +57,25 @@ export const DISCARD_LOCK_MS = 1000;
 export const TURN_LIMITS = [0, 30, 45, 60, 90] as const;
 export type TurnLimit = (typeof TURN_LIMITS)[number];
 
+/** Passes each player gets per game; 0 = unlimited. */
+export const PASS_LIMITS = [0, 1, 2, 3, 5, 8, 10, 15, 20] as const;
+export type PassLimit = (typeof PASS_LIMITS)[number];
+
 export interface RoomSettings {
   turnSeconds: TurnLimit;
   /** 'auto' = 1 deck for 3–6 players, 2 for 7+. */
   decks: 'auto' | 1 | 2;
   /** On: a player who throws their last cards can still be caught bluffing. Off: they finish at once. */
   challengeLastCards: boolean;
+  /** Passes each player gets per game; 0 = unlimited. Out of passes: throw or call bluff. */
+  passLimit: PassLimit;
+  /** Cards per deck: 52, or a short deck. */
+  deckSize: DeckSize;
 }
 
-export const DEFAULT_SETTINGS: RoomSettings = { turnSeconds: 60, decks: 'auto', challengeLastCards: true };
+export const DEFAULT_SETTINGS: RoomSettings = {
+  turnSeconds: 60, decks: 'auto', challengeLastCards: true, passLimit: 0, deckSize: 52,
+};
 
 /** How long players have to opt into the next game after one ends. */
 export const REMATCH_MS = 60_000;
@@ -100,6 +122,8 @@ export interface PublicPlayer {
   cardCount: number;
   finished: boolean;
   place: number | null;
+  /** Passes left this game; null when unlimited or not playing. */
+  passesLeft: number | null;
 }
 
 export interface GameView {
@@ -120,6 +144,12 @@ export interface GameView {
   /** Milliseconds left in the current turn; null when there is no turn limit. */
   turnMsLeft: number | null;
   deckCount: number;
+  /** The ranks in this game's deck. */
+  ranks: Rank[];
+  /** Ranks with every copy out of the game. */
+  outRanks: Rank[];
+  /** Passes per player this game; 0 = unlimited. */
+  passLimit: number;
 }
 
 export interface RoomView {
@@ -176,6 +206,14 @@ export interface DiscardedEvent {
   leaderId: string;
 }
 
+/** Every player has held a full set of this rank at once: it leaves the game from this player's hand. */
+export interface SetRemovedEvent {
+  playerId: string;
+  rank: Rank;
+  /** Cards removed (4 per set). */
+  count: number;
+}
+
 export type Ack = { ok: true } | { ok: false; error: string };
 export type JoinResult = { ok: true; code: string; token: string; playerId: string } | { ok: false; error: string };
 
@@ -204,6 +242,7 @@ export interface ServerToClientEvents {
   'game:thrown': (e: ThrownEvent) => void;
   'game:reveal': (e: RevealEvent) => void;
   'game:discarded': (e: DiscardedEvent) => void;
+  'game:setRemoved': (e: SetRemovedEvent) => void;
   'game:over': (e: { standings: Standing[] }) => void;
   'room:reaction': (e: ReactionEvent) => void;
   'room:kicked': (e: { reason: string }) => void;

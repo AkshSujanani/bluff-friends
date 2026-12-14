@@ -1,7 +1,7 @@
 // Pure Bluff game engine: no sockets, no timers. Every action returns the events it caused.
 import {
-  RANKS, SUITS, MIN_PLAYERS, decksFor, maxThrowFor,
-  type Card, type Rank, type Standing,
+  RANKS, SUITS, MIN_PLAYERS, CARDS_PER_RANK, decksFor, maxThrowFor, ranksForDeck,
+  type Card, type DeckSize, type Rank, type Standing,
 } from '../shared/types.js';
 
 export class GameError extends Error {}
@@ -11,6 +11,7 @@ export interface EnginePlayer {
   name: string;
   hand: Card[];
   finished: boolean;
+  passesUsed: number;
 }
 
 export interface Round {
@@ -31,14 +32,15 @@ export type GameEvent =
       type: 'reveal'; callerId: string; throwerId: string; cards: Card[]; results: boolean[];
       claimedRank: Rank; liar: boolean; loserId: string; pickedCount: number;
     }
+  | { type: 'setRemoved'; playerId: string; rank: Rank; count: number }
   | { type: 'finished'; playerId: string; place: number }
   | { type: 'over'; standings: Standing[] };
 
-export function buildDeck(deckCount: number): Card[] {
+export function buildDeck(deckCount: number, ranks: readonly Rank[] = RANKS): Card[] {
   const cards: Card[] = [];
   for (let d = 0; d < deckCount; d++)
     for (const suit of SUITS)
-      for (const rank of RANKS) cards.push({ id: `${d}-${rank}${suit}`, rank, suit });
+      for (const rank of ranks) cards.push({ id: `${d}-${rank}${suit}`, rank, suit });
   return cards;
 }
 
@@ -65,6 +67,10 @@ export interface GameOptions {
   deckCount?: 1 | 2;
   /** Whether a player's last throw can still be challenged (default true). Off: they finish at once. */
   challengeLastCards?: boolean;
+  /** Passes each player gets per game; 0 or unset = unlimited. */
+  passLimit?: number;
+  /** Cards per deck (default 52). */
+  deckSize?: DeckSize;
 }
 
 export class BluffGame {
@@ -79,20 +85,31 @@ export class BluffGame {
   over = false;
   standings: Standing[] | null = null;
   readonly challengeLastCards: boolean;
+  readonly passLimit: number;
+  /** The ranks in this game's deck. */
+  readonly ranks: Rank[];
+  /** Per rank: players who have held a full set (one of each suit) in hand at the same moment. */
+  readonly fullSetHolders = new Map<Rank, Set<string>>();
+  /** Cards that have left the game: discarded piles and removed sets. */
+  removedCards: Card[] = [];
 
   constructor(players: { id: string; name: string }[], opts: GameOptions = {}) {
     if (players.length < MIN_PLAYERS) throw new GameError(`Need at least ${MIN_PLAYERS} players`);
     const rng = opts.rng ?? Math.random;
     this.deckCount = opts.deckCount ?? decksFor(players.length);
     this.challengeLastCards = opts.challengeLastCards ?? true;
-    this.players = players.map((p) => ({ id: p.id, name: p.name, hand: [], finished: false }));
+    this.passLimit = Math.max(0, opts.passLimit ?? 0);
+    this.ranks = ranksForDeck(opts.deckSize ?? 52);
+    this.players = players.map((p) => ({ id: p.id, name: p.name, hand: [], finished: false, passesUsed: 0 }));
     if (opts.presetHands) {
       this.players.forEach((p, i) => (p.hand = [...(opts.presetHands![i] ?? [])]));
     } else {
-      const deck = shuffle(buildDeck(this.deckCount), rng);
+      const deck = shuffle(buildDeck(this.deckCount, this.ranks), rng);
       deck.forEach((c, i) => this.players[i % this.players.length]!.hand.push(c));
     }
     this.players.forEach((p) => sortHand(p.hand));
+    // Record who was dealt full sets; a set can't leave yet, since nobody else has held it.
+    this.players.forEach((p) => this.recordFullSets(p));
     this.turnId = opts.startingPlayerId ?? this.players[Math.floor(rng() * this.players.length)]!.id;
   }
 
@@ -117,6 +134,66 @@ export class BluffGame {
       if (!p.finished && p.hand.length > 0) return p.id;
     }
     return id;
+  }
+
+  /** Passes the player has left this game; null when unlimited. */
+  passesLeft(id: string): number | null {
+    if (!this.passLimit) return null;
+    return Math.max(0, this.passLimit - this.player(id).passesUsed);
+  }
+
+  /** Ranks with every copy out of the game. */
+  outRanks(): Rank[] {
+    const out = new Map<Rank, number>();
+    for (const c of this.removedCards) out.set(c.rank, (out.get(c.rank) ?? 0) + 1);
+    return this.ranks.filter((r) => (out.get(r) ?? 0) >= CARDS_PER_RANK * this.deckCount);
+  }
+
+  /** Whether autoMove would pass (rather than throw a card) for this player now. */
+  autoMoveWillPass(id: string): boolean {
+    return !!this.round.lastThrow && this.passesLeft(id) !== 0;
+  }
+
+  /** Complete sets of a rank in a hand: one card of each suit per set. */
+  private fullSets(hand: Card[], rank: Rank): number {
+    return Math.min(...SUITS.map((s) => hand.filter((c) => c.rank === rank && c.suit === s).length));
+  }
+
+  /** Note every rank the player now holds a full set of. Returns those ranks. */
+  private recordFullSets(p: EnginePlayer): Rank[] {
+    const ranks = this.ranks.filter((r) => this.fullSets(p.hand, r) > 0);
+    for (const r of ranks) {
+      const set = this.fullSetHolders.get(r) ?? new Set<string>();
+      set.add(p.id);
+      this.fullSetHolders.set(r, set);
+    }
+    return ranks;
+  }
+
+  /**
+   * After a player gains cards: record their full sets, and once every player still in the game
+   * has held a full set of a rank, remove the full sets of that rank from this player's hand.
+   */
+  private checkFullSets(p: EnginePlayer, events: GameEvent[]): void {
+    for (const rank of this.recordFullSets(p)) {
+      const holders = this.fullSetHolders.get(rank)!;
+      if (!this.activePlayers().every((q) => holders.has(q.id))) continue;
+      const sets = this.fullSets(p.hand, rank);
+      const removed: Card[] = [];
+      for (const suit of SUITS) {
+        let n = 0;
+        p.hand = p.hand.filter((c) => {
+          if (n < sets && c.rank === rank && c.suit === suit) {
+            n++;
+            removed.push(c);
+            return false;
+          }
+          return true;
+        });
+      }
+      this.removedCards.push(...removed);
+      events.push({ type: 'setRemoved', playerId: p.id, rank, count: removed.length });
+    }
   }
 
   private assertPlaying(): void {
@@ -188,7 +265,7 @@ export class BluffGame {
       if (!c) throw new GameError("You don't have that card");
       return c;
     });
-    if (this.round.claimedRank === null && (!rank || !RANKS.includes(rank)))
+    if (this.round.claimedRank === null && (!rank || !this.ranks.includes(rank)))
       throw new GameError('Choose which rank you are claiming');
 
     const events: GameEvent[] = [];
@@ -220,14 +297,16 @@ export class BluffGame {
   }
 
   pass(playerId: string): GameEvent[] {
-    this.assertTurn(playerId);
+    const me = this.assertTurn(playerId);
     const last = this.round.lastThrow;
     if (!last) throw new GameError('You start this round, so throw at least one card');
+    if (this.passesLeft(playerId) === 0) throw new GameError('You have no passes left: throw cards or call bluff');
 
     const events: GameEvent[] = [];
     this.settlePendingBefore(playerId, events);
     if (this.over) return events;
 
+    me.passesUsed++;
     this.round.passesInRow++;
     events.push({ type: 'passed', playerId });
 
@@ -235,6 +314,7 @@ export class BluffGame {
     const others = this.players.filter((q) => !q.finished && q.id !== thrower.id).length;
     if (this.round.passesInRow >= others) {
       const count = this.pile.length;
+      this.removedCards.push(...this.pile);
       this.pile = [];
       this.resetRound();
       const leaderId = thrower.finished ? this.nextActiveAfter(thrower.id) : thrower.id;
@@ -279,6 +359,17 @@ export class BluffGame {
     else this.finalizePending(events);
     if (this.over) return events;
 
+    // The pickup may complete a full set that every player has now held.
+    this.checkFullSets(loser, events);
+    if (loser.hand.length === 0 && !loser.finished) {
+      // Everything they picked up left the game: they are out of cards and finish.
+      loser.finished = true;
+      this.finishOrder.push(loser.id);
+      events.push({ type: 'finished', playerId: loser.id, place: this.finishOrder.length });
+      this.checkOver(events);
+      if (this.over) return events;
+    }
+
     const winnerId = liar ? callerId : last.playerId;
     this.turnId = this.player(winnerId).finished ? this.nextActiveAfter(winnerId) : winnerId;
     return events;
@@ -286,8 +377,8 @@ export class BluffGame {
 
   /** Used for a disconnected player whose turn it is. */
   autoMove(playerId: string): GameEvent[] {
-    if (this.round.lastThrow) return this.pass(playerId);
+    if (this.autoMoveWillPass(playerId)) return this.pass(playerId);
     const card = this.player(playerId).hand[0]!;
-    return this.throwCards(playerId, [card.id], card.rank);
+    return this.throwCards(playerId, [card.id], this.round.claimedRank ? undefined : card.rank);
   }
 }

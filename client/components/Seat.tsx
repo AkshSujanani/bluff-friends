@@ -32,6 +32,11 @@ export function Seat({ player, pos, active, compact, secondsLeft }: {
           </motion.span>
         </div>
       )}
+      {!player.finished && player.passesLeft !== null && (
+        <div className={`seat-passes ${player.passesLeft === 0 ? 'none' : ''}`}>
+          {player.passesLeft} pass{player.passesLeft === 1 ? '' : 'es'}
+        </div>
+      )}
       {!player.connected && <div className="seat-offline">offline</div>}
       {active && secondsLeft !== null && <div className={`seat-timer ${secondsLeft <= 10 ? 'low' : ''}`}>⏱ {secondsLeft}s</div>}
     </div>

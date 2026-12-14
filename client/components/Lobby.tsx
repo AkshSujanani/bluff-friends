@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { MIN_PLAYERS, TURN_LIMITS, decksFor, type Ack, type RoomSettings, type RoomView, type TurnLimit } from '../../shared/types';
+import {
+  MIN_PLAYERS, TURN_LIMITS, PASS_LIMITS, DECK_SIZES, decksFor, deckSizeLabel,
+  type Ack, type DeckSize, type PassLimit, type RoomSettings, type RoomView, type TurnLimit,
+} from '../../shared/types';
 import { colorFor } from '../layout';
 import { socket } from '../socket';
 import { Scores } from './Scores';
@@ -104,6 +107,22 @@ export function Settings({ settings, present, editable, onChange }: {
         ) : <b>{deckLabel}</b>}
       </label>
       <label>
+        <span>Deck size</span>
+        {editable ? (
+          <select value={settings.deckSize} onChange={(e) => onChange({ deckSize: Number(e.target.value) as DeckSize })}>
+            {DECK_SIZES.map((d) => <option key={d} value={d}>{deckSizeLabel(d)}</option>)}
+          </select>
+        ) : <b>{deckSizeLabel(settings.deckSize)}</b>}
+      </label>
+      <label>
+        <span>Passes per player</span>
+        {editable ? (
+          <select value={settings.passLimit} onChange={(e) => onChange({ passLimit: Number(e.target.value) as PassLimit })}>
+            {PASS_LIMITS.map((n) => <option key={n} value={n}>{passLabel(n)}</option>)}
+          </select>
+        ) : <b>{passLabel(settings.passLimit)}</b>}
+      </label>
+      <label>
         <span>Last cards can be challenged</span>
         {editable ? (
           <input type="checkbox" checked={settings.challengeLastCards} onChange={(e) => onChange({ challengeLastCards: e.target.checked })} />
@@ -113,8 +132,11 @@ export function Settings({ settings, present, editable, onChange }: {
         {settings.challengeLastCards
           ? 'A player who throws their last cards finishes only if nobody catches them bluffing.'
           : 'A player who throws their last cards finishes straight away.'}
-        {settings.turnSeconds > 0 && ' When time runs out, the game passes for you (or throws your lowest card if you start the round).'}
+        {settings.passLimit > 0 && ` Each player can pass ${settings.passLimit} time${settings.passLimit === 1 ? '' : 's'} per game; after that you must throw or call bluff.`}
+        {settings.turnSeconds > 0 && ' When time runs out, the game passes for you (or throws your lowest card if you start the round or have no passes left).'}
       </p>
     </div>
   );
 }
+
+const passLabel = (n: number) => (n === 0 ? 'Unlimited' : `${n} per game`);

@@ -217,3 +217,118 @@ describe('room options', () => {
     expect(() => g.callBluff('p2')).toThrow(/already finished/);
   });
 });
+
+describe('deck size', () => {
+  it('deals a 32-card deck without 2–6', () => {
+    const g = new BluffGame(players(3), { deckSize: 32 });
+    const all = g.players.flatMap((p) => p.hand);
+    expect(all.length).toBe(32);
+    expect(new Set(ids(all)).size).toBe(32);
+    expect(all.some((x) => ['2', '3', '4', '5', '6'].includes(x.rank))).toBe(false);
+    expect(g.ranks).toEqual(['A', '7', '8', '9', '10', 'J', 'Q', 'K']);
+  });
+  it('deals each short size with two decks', () => {
+    for (const size of [52, 36, 32, 24] as const) {
+      const g = new BluffGame(players(7), { deckSize: size });
+      expect(g.players.reduce((n, p) => n + p.hand.length, 0)).toBe(size * 2);
+    }
+  });
+  it('rejects claiming a rank that is not in the deck', () => {
+    const g = new BluffGame(players(3), { presetHands: [hand('K'), hand('Q'), hand('J')], startingPlayerId: 'p0', deckSize: 24 });
+    expect(() => g.throwCards('p0', ids(g.player('p0').hand), '5')).toThrow(/rank/);
+    g.throwCards('p0', ids(g.player('p0').hand), 'K');
+  });
+});
+
+describe('pass limit', () => {
+  const limited = (limit: number) => new BluffGame(players(4), {
+    presetHands: [hand('K', 'K', 'Q'), hand('3', '4'), hand('5', '6'), hand('7', '8')], startingPlayerId: 'p0', passLimit: limit,
+  });
+  it('is unlimited by default', () => {
+    const g = game([hand('K', 'Q'), hand('3', '4'), hand('5', '6')]);
+    expect(g.passesLeft('p1')).toBeNull();
+  });
+  it('blocks passing once a player has used their passes', () => {
+    const g = limited(1);
+    expect(g.passesLeft('p1')).toBe(1);
+    g.throwCards('p0', [g.player('p0').hand[0]!.id], 'K');
+    g.pass('p1');
+    expect(g.passesLeft('p1')).toBe(0);
+    g.pass('p2');
+    g.pass('p3'); // pile discarded, p0 leads again
+    g.throwCards('p0', [g.player('p0').hand[0]!.id], 'K');
+    expect(() => g.pass('p1')).toThrow(/no passes left/);
+    expect(g.autoMoveWillPass('p1')).toBe(false);
+    // Calling bluff is still allowed.
+    expect(g.callBluff('p1')[0]).toMatchObject({ type: 'reveal' });
+  });
+  it('auto-moves by throwing the lowest card when out of passes', () => {
+    const g = limited(1);
+    g.throwCards('p0', [g.player('p0').hand[0]!.id], 'K');
+    g.pass('p1');
+    g.pass('p2');
+    g.pass('p3');
+    g.throwCards('p0', [g.player('p0').hand[0]!.id], 'K');
+    const ev = g.autoMove('p1');
+    expect(ev).toContainEqual({ type: 'thrown', playerId: 'p1', count: 1, rank: 'K' });
+    expect(g.player('p1').hand.length).toBe(1);
+  });
+});
+
+describe('full sets', () => {
+  const s = (rank: Rank, suit: Card['suit']): Card => ({ id: `t${uid++}-${rank}${suit}`, rank, suit });
+  const eights = () => [s('8', 'S'), s('8', 'H'), s('8', 'D')];
+
+  it('records a full set dealt to a player', () => {
+    const g = game([[...eights(), s('8', 'C')], hand('3'), hand('5')]);
+    expect([...g.fullSetHolders.get('8')!]).toEqual(['p0']);
+  });
+
+  it('does not count three of a rank plus another card', () => {
+    // p0 honestly throws a 7; p1 calls and picks it up, holding 8,8,8,7.
+    const g = game([[s('7', 'C'), s('Q', 'S')], [...eights(), s('A', 'S')], hand('5', '6')]);
+    g.fullSetHolders.set('8', new Set(['p0', 'p2']));
+    g.throwCards('p0', [g.player('p0').hand.find((x) => x.rank === '7')!.id], '7');
+    const ev = g.callBluff('p1');
+    expect(ev.some((e) => e.type === 'setRemoved')).toBe(false);
+    expect(g.fullSetHolders.get('8')!.has('p1')).toBe(false);
+    expect(g.player('p1').hand.length).toBe(5);
+  });
+
+  it('records but keeps a set while some player has not held it', () => {
+    const g = game([[s('8', 'C'), s('Q', 'S')], [...eights(), s('A', 'S')], hand('5', '6')]);
+    g.fullSetHolders.set('8', new Set(['p0']));
+    g.throwCards('p0', [g.player('p0').hand.find((x) => x.rank === '8')!.id], '8');
+    const ev = g.callBluff('p1'); // honest: p1 picks up 8♣ and holds the full set
+    expect(ev.some((e) => e.type === 'setRemoved')).toBe(false);
+    expect([...g.fullSetHolders.get('8')!].sort()).toEqual(['p0', 'p1']);
+    expect(g.player('p1').hand.filter((x) => x.rank === '8').length).toBe(4);
+    expect(g.outRanks()).toEqual([]);
+  });
+
+  it('removes the set once every player has held it', () => {
+    const g = game([[s('8', 'C'), s('Q', 'S')], [...eights(), s('A', 'S')], hand('5', '6')]);
+    g.fullSetHolders.set('8', new Set(['p0', 'p2']));
+    g.throwCards('p0', [g.player('p0').hand.find((x) => x.rank === '8')!.id], '8');
+    const ev = g.callBluff('p1');
+    expect(ev).toContainEqual({ type: 'setRemoved', playerId: 'p1', rank: '8', count: 4 });
+    expect(g.player('p1').hand.map((x) => x.rank)).toEqual(['A']);
+    expect(g.removedCards.map((x) => x.rank)).toEqual(['8', '8', '8', '8']);
+    expect(g.outRanks()).toEqual(['8']);
+    expect(g.turnId).toBe('p0'); // the challenge winner still leads
+  });
+
+  it('counts an all-pass discard as out of the game', () => {
+    const g = game([hand('K', 'K', 'K', 'K', 'Q'), hand('3', '4'), hand('5', '6')]);
+    g.throwCards('p0', ids(g.player('p0').hand.filter((x) => x.rank === 'K')), 'K');
+    g.pass('p1');
+    g.pass('p2');
+    expect(g.outRanks()).toEqual(['K']);
+  });
+
+  it('starts every new game with all sets back', () => {
+    const g = new BluffGame(players(4));
+    expect(g.removedCards).toEqual([]);
+    expect(g.outRanks()).toEqual([]);
+  });
+});

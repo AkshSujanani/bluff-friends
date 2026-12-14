@@ -3,9 +3,10 @@ import type { Server, Socket } from 'socket.io';
 import { BluffGame, GameError, type GameEvent } from './game.js';
 import {
   MAX_PLAYERS, MIN_PLAYERS, DEAL_LOCK_MS, REVEAL_LOCK_MS, DISCARD_LOCK_MS, REMATCH_MS,
-  DEFAULT_SETTINGS, TURN_LIMITS, REACTIONS,
+  DEFAULT_SETTINGS, TURN_LIMITS, REACTIONS, PASS_LIMITS, DECK_SIZES, rankPlural,
   type ChatMessage, type ClientToServerEvents, type ServerToClientEvents, type RoomView, type Ack,
   type RoomSettings, type ScoreRow, type Standing, type Reaction, type TurnLimit,
+  type PassLimit, type DeckSize,
 } from '../shared/types.js';
 
 type IO = Server<ClientToServerEvents, ServerToClientEvents>;
@@ -85,11 +86,12 @@ export function registerRooms(io: IO): void {
           return {
             id: gp.id, name: gp.name, connected: !!m?.socketId, isHost: gp.id === room.hostId,
             cardCount: gp.hand.length, finished: gp.finished, place: place >= 0 ? place + 1 : null,
+            passesLeft: g.passesLeft(gp.id),
           };
         })
       : room.members.map((m) => ({
           id: m.id, name: m.name, connected: m.socketId !== null, isHost: m.id === room.hostId,
-          cardCount: 0, finished: false, place: null,
+          cardCount: 0, finished: false, place: null, passesLeft: null,
         }));
     return {
       code: room.code,
@@ -110,6 +112,9 @@ export function registerRooms(io: IO): void {
         lockMs: Math.max(0, room.lockedUntil - now),
         turnMsLeft: room.turnDeadline && !g.over ? Math.max(0, room.turnDeadline - now) : null,
         deckCount: g.deckCount,
+        ranks: g.ranks,
+        outRanks: g.outRanks(),
+        passLimit: g.passLimit,
       },
       settings: room.settings,
       scores: [...room.scores.values()].sort((a, b) => b.points - a.points || b.wins - a.wins || a.name.localeCompare(b.name)),
@@ -175,8 +180,8 @@ export function registerRooms(io: IO): void {
       return;
     }
     try {
-      const last = g.round.lastThrow;
-      chat(room, 'system', `${nameOf(room, turnId)} ran out of time, so they ${last ? 'pass' : 'throw their lowest card'}`);
+      const pass = g.autoMoveWillPass(turnId);
+      chat(room, 'system', `${nameOf(room, turnId)} ran out of time, so they ${pass ? 'pass' : 'throw their lowest card'}`);
       applyEvents(room, g.autoMove(turnId));
     } catch (err) {
       console.error(err);
@@ -193,16 +198,22 @@ export function registerRooms(io: IO): void {
   // ---------- starting, ending and scoring games ----------
 
   function startGame(room: Room, players: Member[]): void {
-    const { decks, challengeLastCards } = room.settings;
+    const { decks, challengeLastCards, passLimit, deckSize } = room.settings;
     room.game = new BluffGame(players.map((m) => ({ id: m.id, name: m.name })), {
       deckCount: decks === 'auto' ? undefined : decks,
       challengeLastCards,
+      passLimit,
+      deckSize,
     });
     room.rematch = null;
     room.lockedUntil = Date.now() + DEAL_LOCK_MS;
     const g = room.game;
-    io.to(room.code).emit('game:dealt', { order: g.players.map((p) => p.id), total: 52 * g.deckCount, deckCount: g.deckCount });
-    chat(room, 'system', `Shuffling ${g.deckCount === 2 ? 'two decks' : 'the deck'}… ${nameOf(room, g.turnId)} goes first.`);
+    const total = g.players.reduce((n, p) => n + p.hand.length, 0);
+    io.to(room.code).emit('game:dealt', { order: g.players.map((p) => p.id), total, deckCount: g.deckCount });
+    const deckWord = deckSize === 52 ? '' : ` ${deckSize}-card`;
+    const decksText = g.deckCount === 2 ? `two${deckWord} decks` : `the${deckWord} deck`;
+    const passText = passLimit ? ` Everyone gets ${passLimit} pass${passLimit === 1 ? '' : 'es'} this game.` : '';
+    chat(room, 'system', `Shuffling ${decksText}… ${nameOf(room, g.turnId)} goes first.${passText}`);
     schedule(room);
     broadcast(room);
   }
@@ -261,6 +272,11 @@ export function registerRooms(io: IO): void {
             : `${thrower} told the truth! ${caller} picks up ${e.pickedCount} cards.`);
           break;
         }
+        case 'setRemoved':
+          room.lockedUntil = Math.max(room.lockedUntil, Date.now() + DISCARD_LOCK_MS);
+          io.to(room.code).emit('game:setRemoved', { playerId: e.playerId, rank: e.rank, count: e.count });
+          chat(room, 'alert', `Every player has held all four ${rankPlural(e.rank, 4)}: ${nameOf(room, e.playerId)}'s ${e.count} ${rankPlural(e.rank, e.count)} leave the game.`);
+          break;
         case 'finished':
           chat(room, 'alert', `🎉 ${nameOf(room, e.playerId)} finished ${ordinal(e.place)}!`);
           break;
@@ -302,7 +318,7 @@ export function registerRooms(io: IO): void {
       const turn = room.members.find((m) => m.id === g.turnId);
       if (turn?.disconnectedAt && now - turn.disconnectedAt > AUTO_MOVE_MS) {
         try {
-          chat(room, 'system', `${turn.name} is disconnected, so they move automatically`);
+          chat(room, 'system', `${turn.name} is disconnected, so they ${g.autoMoveWillPass(turn.id) ? 'pass' : 'throw their lowest card'}`);
           applyEvents(room, g.autoMove(turn.id));
           turn.disconnectedAt = now; // give them another window before the next auto move
         } catch { /* ignore */ }
@@ -432,6 +448,14 @@ export function registerRooms(io: IO): void {
           next.decks = p.decks;
         }
         if (p?.challengeLastCards !== undefined) next.challengeLastCards = !!p.challengeLastCards;
+        if (p?.passLimit !== undefined) {
+          if (!PASS_LIMITS.includes(p.passLimit as PassLimit)) throw new GameError('Invalid pass limit');
+          next.passLimit = p.passLimit;
+        }
+        if (p?.deckSize !== undefined) {
+          if (!DECK_SIZES.includes(p.deckSize as DeckSize)) throw new GameError('Invalid deck size');
+          next.deckSize = p.deckSize;
+        }
         r.settings = next;
         ack({ ok: true });
         broadcast(r);
