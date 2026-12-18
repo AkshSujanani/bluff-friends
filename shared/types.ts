@@ -124,15 +124,6 @@ export interface PublicPlayer {
   place: number | null;
   /** Passes left this game; null when unlimited or not playing. */
   passesLeft: number | null;
-  /** The prank target's cards; sent only to players who are in on the prank. */
-  hand?: Card[];
-}
-
-/** Sent only to players who opened a prank link. */
-export interface PrankView {
-  targetId: string | null;
-  /** Everyone in on it. */
-  insiderIds: string[];
 }
 
 export interface GameView {
@@ -174,8 +165,6 @@ export interface RoomView {
   rematch: RematchView | null;
   /** True when you are in the room but not dealt into the current game. */
   spectating: boolean;
-  /** Set only for players who are in on the prank. */
-  prank?: PrankView;
 }
 
 export interface ChatMessage {
@@ -241,8 +230,6 @@ export interface ClientToServerEvents {
   'game:rematchNow': (ack: (r: Ack) => void) => void;
   'room:settings': (p: Partial<RoomSettings>, ack: (r: Ack) => void) => void;
   'room:kick': (p: { playerId: string }, ack: (r: Ack) => void) => void;
-  'prank:redeem': (pass: string, ack: (r: Ack) => void) => void;
-  'prank:target': (p: { playerId: string | null }, ack: (r: Ack) => void) => void;
   'room:react': (emoji: string) => void;
   'chat:send': (text: string, ack?: (r: Ack) => void) => void;
 }
