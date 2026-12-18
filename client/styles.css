@@ -288,3 +288,12 @@ input:focus { border-color: var(--gold); }
 .next-settings { margin-top: 12px; text-align: left; }
 .next-settings summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
 .modal .scores h3 { margin: 16px 0 6px; font-size: 1rem; }
+
+/* ---------- pranks ---------- */
+.seat-hand { position: absolute; top: calc(100% + 3px); left: 0; right: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; }
+.seat-hand span { background: #fff; color: #1b1b1b; font-size: .68rem; font-weight: 700; line-height: 1; padding: 2px 3px; border-radius: 3px; }
+.seat-hand small { font-weight: 600; opacity: .7; }
+.prank-panel { text-align: left; margin-top: 14px; padding: 12px; border-radius: 12px; background: rgba(242,193,78,.07); border: 1px dashed rgba(242,193,78,.5); }
+.prank-panel label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; }
+.prank-panel select { background: #0b2418; color: var(--ink); border: 1px solid rgba(255,255,255,.2); border-radius: 8px; padding: 6px 8px; font: inherit; }
+.prank-panel p { font-size: .8rem; margin: 0; }
