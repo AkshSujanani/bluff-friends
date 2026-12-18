@@ -7,6 +7,7 @@ import {
 import { colorFor } from '../layout';
 import { socket } from '../socket';
 import { Scores } from './Scores';
+import { PrankPanel } from './Prank';
 
 export function Lobby({ view, onStart, onLeave, onToast }: {
   view: RoomView; onStart: () => void; onLeave: () => void; onToast: (msg: string) => void;
@@ -57,6 +58,8 @@ export function Lobby({ view, onStart, onLeave, onToast }: {
         </ul>
 
         <Settings settings={view.settings} present={present} editable={isHost} onChange={(p) => socket.emit('room:settings', p, ack)} />
+
+        {view.prank && <PrankPanel view={view} onPick={(playerId) => socket.emit('prank:target', { playerId }, ack)} />}
 
         {need > 0 && <p className="muted">Waiting for {need} more player{need > 1 ? 's' : ''} (minimum {MIN_PLAYERS}).</p>}
         <div className="row">

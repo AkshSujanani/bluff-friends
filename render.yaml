@@ -6,3 +6,7 @@ services:
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /healthz
+    envVars:
+      # Signs prank links (npm run prank-link). Change it to cancel links already handed out.
+      - key: PRANK_SECRET
+        generateValue: true

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { socket, loadSession, saveSession, clearSession } from './socket';
+import { socket, loadSession, saveSession, clearSession, loadPrankPass, clearPrankPass } from './socket';
 import { REACTIONS, rankPlural, type ChatMessage, type DealtEvent, type JoinResult, type RoomView } from '../shared/types';
 import { setSoundEnabled, soundEnabled, unlockAudio } from './feedback';
 import { useWakeLock } from './hooks';
@@ -54,6 +54,12 @@ export default function App() {
     }
     saveSession({ code: r.code, token: r.token, name });
     setUrlCode(r.code);
+    const pass = loadPrankPass();
+    if (pass) socket.emit('prank:redeem', pass, (p) => {
+      if (p.ok) return;
+      clearPrankPass();
+      showToast(p.error);
+    });
   }, [showToast]);
 
   useEffect(() => {

@@ -1,11 +1,28 @@
 import { motion } from 'framer-motion';
-import type { PublicPlayer } from '../../shared/types';
+import { RANKS, SUIT_SYMBOLS, type Card, type PublicPlayer } from '../../shared/types';
 import { colorFor, type Pt } from '../layout';
 
 const MEDALS = ['🥇', '🥈', '🥉'];
 
-export function Seat({ player, pos, active, compact, secondsLeft }: {
+/** The prank target's cards, grouped by rank; hover a rank for its suits. */
+function ShownHand({ cards }: { cards: Card[] }) {
+  return (
+    <div className="seat-hand">
+      {RANKS.map((rank) => ({ rank, held: cards.filter((c) => c.rank === rank) }))
+        .filter(({ held }) => held.length > 0)
+        .map(({ rank, held }) => (
+          <span key={rank} title={held.map((c) => `${c.rank}${SUIT_SYMBOLS[c.suit]}`).join(' ')}>
+            {rank}{held.length > 1 && <small>×{held.length}</small>}
+          </span>
+        ))}
+    </div>
+  );
+}
+
+export function Seat({ player, pos, active, compact, secondsLeft, hand }: {
   player: PublicPlayer; pos: Pt; active: boolean; compact: boolean; secondsLeft: number | null;
+  /** Set only on the prank target, and only if you are in on it. */
+  hand?: Card[];
 }) {
   const backs = Math.min(player.cardCount, 6);
   return (
@@ -32,6 +49,7 @@ export function Seat({ player, pos, active, compact, secondsLeft }: {
           </motion.span>
         </div>
       )}
+      {hand && hand.length > 0 && <ShownHand cards={hand} />}
       {!player.finished && player.passesLeft !== null && (
         <div className={`seat-passes ${player.passesLeft === 0 ? 'none' : ''}`}>
           {player.passesLeft} pass{player.passesLeft === 1 ? '' : 'es'}

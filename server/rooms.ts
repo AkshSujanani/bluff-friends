@@ -1,6 +1,7 @@
 import { randomUUID, randomInt } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import { BluffGame, GameError, type GameEvent } from './game.js';
+import { checkPrankPass } from './prank.js';
 import {
   MAX_PLAYERS, MIN_PLAYERS, DEAL_LOCK_MS, REVEAL_LOCK_MS, DISCARD_LOCK_MS, REMATCH_MS,
   DEFAULT_SETTINGS, TURN_LIMITS, REACTIONS, PASS_LIMITS, DECK_SIZES, rankPlural,
@@ -21,6 +22,15 @@ interface Member {
   /** Send times of recent chat messages, for the rate limit. */
   chatTimes: number[];
   lastReactionAt: number;
+  /** When this member's prank pass runs out; null without one. */
+  insiderUntil: number | null;
+}
+
+/** Lasts one game. */
+interface Prank {
+  targetId: string;
+  /** False until the game is dealt. */
+  active: boolean;
 }
 
 interface Room {
@@ -38,6 +48,9 @@ interface Room {
   /** The one pending timer: the turn limit while playing, the rematch countdown after a game. */
   timer: ReturnType<typeof setTimeout> | null;
   rematch: { deadline: number; ready: Set<string> } | null;
+  prank: Prank | null;
+  /** The current game is (or was) a prank, so it doesn't count towards the scores. */
+  unscored: boolean;
 }
 
 const rooms = new Map<string, Room>();
@@ -67,7 +80,10 @@ const cleanName = (n: unknown) => String(n ?? '').replace(/\s+/g, ' ').trim().sl
 
 const newMember = (name: string): Member => ({
   id: randomUUID(), token: randomUUID(), name, socketId: null, disconnectedAt: null, chatTimes: [], lastReactionAt: 0,
+  insiderUntil: null,
 });
+
+const isInsider = (m: Member, now = Date.now()) => m.insiderUntil !== null && m.insiderUntil > now;
 
 const names = (list: string[]) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`);
 
@@ -79,6 +95,8 @@ export function registerRooms(io: IO): void {
   function viewFor(room: Room, member: Member): RoomView {
     const g = room.game;
     const now = Date.now();
+    const insider = isInsider(member, now) && room.prank?.targetId !== member.id;
+    const shownId = insider && room.prank?.active ? room.prank.targetId : null;
     const players = g
       ? g.players.map((gp) => {
           const m = room.members.find((x) => x.id === gp.id);
@@ -87,6 +105,7 @@ export function registerRooms(io: IO): void {
             id: gp.id, name: gp.name, connected: !!m?.socketId, isHost: gp.id === room.hostId,
             cardCount: gp.hand.length, finished: gp.finished, place: place >= 0 ? place + 1 : null,
             passesLeft: g.passesLeft(gp.id),
+            ...(gp.id === shownId ? { hand: gp.hand } : {}),
           };
         })
       : room.members.map((m) => ({
@@ -123,6 +142,9 @@ export function registerRooms(io: IO): void {
         players: connected(room).map((m) => ({ id: m.id, name: m.name, ready: room.rematch!.ready.has(m.id) })),
       },
       spectating: !!g && !g.players.some((p) => p.id === member.id),
+      ...(insider && {
+        prank: { targetId: room.prank?.targetId ?? null, insiderIds: room.members.filter((m) => isInsider(m, now)).map((m) => m.id) },
+      }),
     };
   }
 
@@ -207,6 +229,12 @@ export function registerRooms(io: IO): void {
     });
     room.rematch = null;
     room.lockedUntil = Date.now() + DEAL_LOCK_MS;
+    if (room.prank) {
+      const { targetId } = room.prank;
+      const enabled = room.members.some((m) => m.id !== targetId && isInsider(m));
+      room.prank = enabled && players.some((m) => m.id === targetId) ? { targetId, active: true } : null;
+    }
+    room.unscored = !!room.prank;
     const g = room.game;
     const total = g.players.reduce((n, p) => n + p.hand.length, 0);
     io.to(room.code).emit('game:dealt', { order: g.players.map((p) => p.id), total, deckCount: g.deckCount });
@@ -281,9 +309,10 @@ export function registerRooms(io: IO): void {
           chat(room, 'alert', `🎉 ${nameOf(room, e.playerId)} finished ${ordinal(e.place)}!`);
           break;
         case 'over':
-          recordScores(room, e.standings);
+          if (!room.unscored) recordScores(room, e.standings);
           io.to(room.code).emit('game:over', { standings: e.standings });
           chat(room, 'alert', `Game over! Only two players are left. Tap Play again within ${REMATCH_MS / 1000} seconds for another game.`);
+          room.prank = null;
           break;
       }
     }
@@ -294,6 +323,7 @@ export function registerRooms(io: IO): void {
   function leaveRoom(room: Room, member: Member, message = `${member.name} left`): void {
     room.members = room.members.filter((m) => m.id !== member.id);
     room.rematch?.ready.delete(member.id);
+    if (room.prank && !room.prank.active && room.prank.targetId === member.id) room.prank = null;
     if (room.members.length === 0) return deleteRoom(room);
     if (room.hostId === member.id) room.hostId = (room.members.find((m) => m.socketId) ?? room.members[0]!).id;
     chat(room, 'system', message);
@@ -307,6 +337,11 @@ export function registerRooms(io: IO): void {
       if (room.members.every((m) => !m.socketId) && now - room.lastActivity > ROOM_IDLE_MS) {
         deleteRoom(room);
         continue;
+      }
+      const expired = room.members.filter((m) => m.insiderUntil !== null && m.insiderUntil <= now);
+      if (expired.length) {
+        for (const m of expired) m.insiderUntil = null;
+        broadcast(room);
       }
       if (!room.game) {
         for (const m of [...room.members])
@@ -371,6 +406,7 @@ export function registerRooms(io: IO): void {
       const r: Room = {
         code: newCode(), hostId: m.id, members: [m], game: null, chat: [], lockedUntil: 0, lastActivity: Date.now(),
         settings: { ...DEFAULT_SETTINGS }, scores: new Map(), turnDeadline: null, timer: null, rematch: null,
+        prank: null, unscored: false,
       };
       rooms.set(r.code, r);
       attach(r, m);
@@ -409,6 +445,7 @@ export function registerRooms(io: IO): void {
       const h = here();
       if (!h) return;
       const { r, m } = h;
+      if (r.prank?.active && r.prank.targetId === m.id) r.prank = null;
       void socket.leave(r.code);
       room = me = null;
       const inGame = r.game && !r.game.over && r.game.players.some((gp) => gp.id === m.id);
@@ -537,6 +574,34 @@ export function registerRooms(io: IO): void {
       chat(h.r, 'user', t, h.m);
       reply({ ok: true });
     });
+
+    socket.on('prank:redeem', (pass, ack) => {
+      try {
+        const h = here();
+        if (!h) throw new GameError('You are not in a room');
+        const until = checkPrankPass(pass, process.env.PRANK_SECRET);
+        if (!until) throw new GameError('That prank link is not valid or has run out');
+        const { r, m } = h;
+        m.insiderUntil = until;
+        ack({ ok: true });
+        if (r.prank?.targetId === m.id) r.prank = null;
+        broadcast(r);
+      } catch (err) {
+        fail(ack, err);
+      }
+    });
+
+    socket.on('prank:target', (p, ack) =>
+      asHost(ack, (r, host) => {
+        if (!isInsider(host)) throw new GameError('You need a prank link for that');
+        if (r.game) throw new GameError('Pick someone in the lobby');
+        const target = p?.playerId ? r.members.find((m) => m.id === p.playerId) : null;
+        if (target === undefined) throw new GameError('That player is not in the room');
+        if (target && isInsider(target)) throw new GameError(`${target.name} is in on the prank`);
+        r.prank = target && { targetId: target.id, active: false };
+        ack({ ok: true });
+        broadcast(r);
+      }));
 
     socket.on('room:react', (emoji) => {
       const h = here();

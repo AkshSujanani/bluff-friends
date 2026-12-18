@@ -8,6 +8,7 @@
     "dev": "concurrently -k -n server,client -c green,cyan \"tsx watch server/index.ts\" \"vite\"",
     "build": "vite build && tsc -p server",
     "start": "node build/server/index.js",
+    "prank-link": "tsx server/prank-link.ts",
     "typecheck": "tsc -p . && tsc -p server --noEmit"
   },
   "keywords": [],

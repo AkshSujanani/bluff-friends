@@ -267,6 +267,7 @@ export function Table({ view, deal, onDealDone, onToast, onLeave }: Props) {
               active={p.id === g.turnId && !g.over}
               compact={w < 640}
               secondsLeft={p.id === g.turnId && !locked ? secondsLeft : null}
+              hand={deal ? undefined : p.hand}
             />
           ))}
 
